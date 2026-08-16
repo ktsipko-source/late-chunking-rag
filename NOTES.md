@@ -314,6 +314,7 @@ C:\<your-folder>\
     ├── install_rag_deps.bat          ← double-click to install deps
     ├── ping_server.bat               ← double-click to check server
     ├── run_smoke_test.bat            ← double-click to verify the pipeline
+    ├── run_rag_eval.bat              ← double-click to run the golden-set evaluation (§18)
     │
     ├── *.sh                          ← Linux twin of every .bat above (§17)
     ├── install_llama_server.sh       ← Linux only: download the llama.cpp server (§17)
@@ -352,6 +353,8 @@ Everything is configured in one file, `RAG_project\rag.json`:
   "min_chunk_tokens":  16,
   "top_k":             4,
   "hybrid":            true,
+  "retrieval_log":     true,
+  "agentic_retry":     true,
   "docs_dir":          "docs",
   "doc_paths":         [],
   "doc_glob":          null,
@@ -1412,6 +1415,7 @@ All other files are either automatic or one-time:
 | `run_rag.bat` | Convenience wrapper for the terminal `rag_run.py` |
 | `ping_server.bat` | Optional — troubleshooting only |
 | `smoke_test.py` | Only if something breaks |
+| `run_rag_eval.bat` / `rag_eval.py` | Weekly — `--log-report`, then tune by measurement (§19) |
 | `vector_cache_*.npz` | Auto-created and updated — never edit |
 | `NOTES.md` | Reference only |
 
@@ -1563,4 +1567,25 @@ Strong questions never enter the branch, so they pay zero cost. The retry
 costs one short LLM call plus one retrieval pass, only on weak questions.
 Both features measure cleanly: `rag_eval.py --compare` before/after, and the
 `retried` flag in the log shows how often real questions need it.
+
+### The weekly improvement loop
+
+The pipeline improves by measurement, not by feel. Make this a habit
+(weekly, or after heavy use):
+
+```
+1. python rag_eval.py --log-report          # what did real usage look like?
+2. Add the WEAKEST questions to eval_set.json (with the correct source
+   and answer facts — see §18).
+3. Tune ONE thing (top_k, min_chunk_tokens, rerank_candidates, a prompt).
+4. python rag_eval.py --compare eval_results/<last-good>.json
+5. Better? --save a new reference. Worse? revert the change.
+```
+
+Rules that keep the loop honest:
+- Change one parameter per cycle — otherwise the numbers name no cause.
+- Never delete a question from the set because it fails; that question IS
+  the work list.
+- The saved results record the config, so every comparison states exactly
+  what changed.
 

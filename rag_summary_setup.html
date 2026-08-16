@@ -249,7 +249,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 1 of 8</span>
+    <span>Page 1 of 9</span>
   </div>
 </div>
 
@@ -373,7 +373,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 2 of 8</span>
+    <span>Page 2 of 9</span>
   </div>
 </div>
 
@@ -407,7 +407,7 @@
     <div><span style="color:#64748b">    ├── </span><span style="color:#6b7280">rag_eval.py</span><span style="color:#94a3b8">  ← golden-set evaluation: hit@k · MRR · answer checks</span></div>
     <div><span style="color:#64748b">    ├── </span><span style="color:#6b7280">setup_rag.py  /  ping_server.py</span><span style="color:#94a3b8">  ← one-time utilities</span></div>
     <div style="color:#64748b">    │</div>
-    <div><span style="color:#64748b">    ├── </span><span style="color:#fbbf24">run_rag.bat</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">install_rag_deps.bat</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">ping_server.bat</span></div>
+    <div><span style="color:#64748b">    ├── </span><span style="color:#fbbf24">run_rag.bat</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">install_rag_deps.bat</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">ping_server.bat</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">run_rag_eval.bat</span></div>
     <div><span style="color:#64748b">    ├── </span><span style="color:#fbbf24">*.sh</span><span style="color:#94a3b8">  ← Linux twin of every .bat · plus </span><span style="color:#fbbf24">install_llama_server.sh</span><span style="color:#94a3b8"> / </span><span style="color:#fbbf24">run_model.sh</span></div>
     <div><span style="color:#64748b">    ├── </span><span style="color:#6b7280">llama-cpp/</span><span style="color:#94a3b8">  ← Linux only: llama-server binary (created by install_llama_server.sh)</span></div>
     <div><span style="color:#64748b">    ├── </span><span style="color:#4ade80;font-weight:700">docs/</span><span style="color:#94a3b8">  ← generated parts (what gets embedded) — don't edit by hand</span></div>
@@ -425,7 +425,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 3 of 8</span>
+    <span>Page 3 of 9</span>
   </div>
 </div>
 
@@ -452,6 +452,8 @@
   "min_chunk_tokens":  16,
   "top_k":             4,
   "hybrid":            true,
+  "retrieval_log":     true,
+  "agentic_retry":     true,
   "docs_dir":          "docs",
   "doc_glob":          null,
   "generation":        { "max_tokens": 512 },
@@ -470,10 +472,10 @@
             <tr><td>embed_model_path / embed_local_only</td><td>load from disk / cache, no HF fetch</td></tr>
             <tr><td>docs_dir / doc_glob</td><td>what gets ingested</td></tr>
             <tr><td>hybrid = true</td><td>dense + BM25 lexical retrieval (exact-term matching)</td></tr>
-            <tr><td>min_chunk_tokens</td><td>merge tiny (title-only) chunks into the next one; 0 = off</td></tr>
-            <tr><td>retrieval_log</td><td>log every question + retrieved sources to retrieval_log.jsonl (local)</td></tr>
-            <tr><td>agentic_retry</td><td>one extra search pass with new terms when retrieval scores weak</td></tr>
-            <tr><td>llm_timeout_s</td><td>watchdog: max silence between streamed tokens; total time unlimited</td></tr>
+            <tr><td>min_chunk_tokens</td><td>merge tiny title chunks into the next one</td></tr>
+            <tr><td>retrieval_log</td><td>log questions + sources to a local file</td></tr>
+            <tr><td>agentic_retry</td><td>extra search pass when retrieval is weak</td></tr>
+            <tr><td>llm_timeout_s</td><td>watchdog: max silence between tokens</td></tr>
             <tr><td>system_prompt = null</td><td>use built-in default</td></tr>
           </tbody>
         </table>
@@ -482,18 +484,51 @@
     </div>
   </div>
 
+  <div class="page-footer">
+    <span>Late Chunking RAG Pipeline — Summary</span>
+    <span>Page 4 of 9</span>
+  </div>
+</div>
+
+
+<!-- ══════════════════════════════════════════════════════════
+     PAGE 5 — RETRIEVAL INTELLIGENCE
+══════════════════════════════════════════════════════════ -->
+<div class="page">
+  <div class="section-label">04b — Retrieval Intelligence</div>
+  <h2>Hybrid Search, Multi-Query &amp; Self-Correction</h2>
+
+  <p style="font-size:8.5pt;color:var(--muted)">Four layers work together on every question: hybrid first-stage search, LLM query expansion, cross-encoder reranking, and — when even the best result is weak — one self-correcting retry. Everything is measured, not guessed: each question logs what it retrieved and how strongly.</p>
+
   <div class="callout info">
     <span class="callout-icon">&#128279;</span>
     <div class="callout-body">
       <strong>Hybrid retrieval — dense + BM25 (<code>"hybrid": true</code>)</strong>
-      <p>Retrieval fuses <strong>dense</strong> cosine search (meaning) with a <strong>BM25 lexical</strong> ranking (exact terms — codes, identifiers, command names) via Reciprocal Rank Fusion. Fixes pure-vector's blind spot for exact tokens, with no extra model or VRAM (BM25 is pure Python). On the CLI guide, <code>dot1x guest-vlan timeout</code> moved the exact command chunks from <em>outside the top 5</em> (dense-only) to the <em>top 5</em> (hybrid). Set <code>false</code> for dense-only.</p>
-      <p><strong>Multi-query + conversation-aware</strong> (<code>multi_query</code>, default on): one short LLM call rewrites each question into a standalone query — resolving "it"/"that" from the chat history — plus 2 alternative phrasings; every variant searches the store and the rankings are RRF-fused before reranking. Measured: the follow-up <em>"and how do I delete it?"</em> after a VLAN question retrieved all-wrong "delete" chunks as a single query, but the correct <code>no vlan</code>-family chunks with the rewrite. Costs ~1–3 s per question; <code>false</code> restores single-query retrieval.</p>
+      <p>Retrieval fuses dense cosine search (meaning) with a BM25 lexical ranking (exact terms — codes, identifiers, command names) via Reciprocal Rank Fusion. This fixes pure-vector's blind spot for exact tokens, with no extra model or VRAM (BM25 is pure Python). On the CLI guide, <code>dot1x guest-vlan timeout</code> moved the exact command chunks from <em>outside the top 5</em> (dense-only) to the <em>top 5</em> (hybrid). Set <code>false</code> for dense-only.</p>
+      <p><strong>Multi-query + conversation-aware</strong> (<code>multi_query</code>, default on): one short LLM call rewrites each question into a standalone query — resolving "it"/"that" from the chat history — plus 2 alternative phrasings; every variant searches the store and the rankings are RRF-fused before reranking. Measured: the follow-up <em>"and how do I delete it?"</em> after a VLAN question retrieved all-wrong "delete" chunks as a single query, but the correct <code>no vlan</code>-family chunks with the rewrite. Costs ~1–3 s per question.</p>
+    </div>
+  </div>
+
+  <div class="callout success">
+    <span class="callout-icon">&#9889;</span>
+    <div class="callout-body">
+      <strong>Agentic retry — self-correcting retrieval (<code>"agentic_retry": true</code>)</strong>
+      <p>The cross-encoder reranker scores every candidate; its raw logit has a natural meaning — below <code>retry_min_score</code> (default 0.0) the model says "this chunk does not answer the question". When even the <em>best</em> chunk scores that low, ONE extra LLM call writes alternative search terms (synonyms, the likely official term — the prompt shows what the failed search returned, so the model picks different words), retrieval runs again, and the better-scoring result set wins. A retry can never make results worse, and strong questions never pay the cost.</p>
+    </div>
+  </div>
+
+  <div class="callout info">
+    <span class="callout-icon">&#128202;</span>
+    <div class="callout-body">
+      <strong>Observability + the weekly improvement loop (<code>"retrieval_log": true</code>)</strong>
+      <p>The pipeline keeps a diary. Every question you ask — in Copilot chat or in the terminal — writes one line to a local file: what you asked, which document parts were found, how confident the reranker was, and how long the search took. The file stays on your machine and never enters git.</p>
+      <p><em>A week in practice:</em> you asked 40 questions. You run <code>python rag_eval.py --log-report</code> and it says the weakest one was <em>"How do I mirror traffic to another port?"</em> with score &minus;3.1 — retrieval found nothing convincing, probably because the guide calls it <em>port monitoring</em>, not <em>mirroring</em>. Three small steps fix it: (1) add that question to <code>eval_set.json</code> with the correct source page; (2) change ONE thing (say, raise <code>rerank_candidates</code> 90&#8594;120); (3) run <code>python rag_eval.py --compare eval_results/baseline.json</code>. Did the question start retrieving correctly, with nothing else worse? Keep the change and save a new baseline. Otherwise revert. One question, one change, one measurement (NOTES &sect;18–19).</p>
     </div>
   </div>
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 4 of 8</span>
+    <span>Page 5 of 9</span>
   </div>
 </div>
 
@@ -553,7 +588,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 5 of 8</span>
+    <span>Page 6 of 9</span>
   </div>
 </div>
 
@@ -595,7 +630,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 6 of 8</span>
+    <span>Page 7 of 9</span>
   </div>
 </div>
 
@@ -645,7 +680,7 @@
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 7 of 8</span>
+    <span>Page 8 of 9</span>
   </div>
 </div>
 
@@ -689,7 +724,7 @@ rather than inventing it."</pre>
 
   <div class="page-footer">
     <span>Late Chunking RAG Pipeline — Summary</span>
-    <span>Page 8 of 8</span>
+    <span>Page 9 of 9</span>
   </div>
 </div>
 

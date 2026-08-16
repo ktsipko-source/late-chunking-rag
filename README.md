@@ -23,6 +23,12 @@ Answers appear in one of two places:
 - **Conversation-aware**: follow-ups like "and how do I delete it?" are
   resolved against the chat history before the search.
 - **Cross-encoder reranking** with `BAAI/bge-reranker-v2-m3` for precision.
+- **Agentic retry**: when even the best chunk scores weak, one extra LLM call
+  writes better search terms and retrieval runs again — self-correcting.
+- **Measured quality**: a golden-set evaluation harness (`rag_eval.py`) and a
+  local retrieval log turn tuning into measurement, not guesswork.
+- **Progress watchdog**: answers stream; a slow server is never cut off, a
+  hung one fails fast with a clear error.
 - **Model-agnostic**: connects to any running `llama-server` and reads the
   model name and context size live. No model is hard-coded.
 - **Copilot proxy** (`rag_proxy.py`): injects your document context into every
@@ -101,9 +107,9 @@ RAG system prompt. Every key has a `_help` comment next to it.
 | `rag_proxy.py` | OpenAI-compatible proxy for Copilot chat |
 | `rag_run.py` | Terminal REPL |
 | `smoke_test.py` | Full pipeline health check |
-| `rag_eval.py` | Golden-set evaluation: retrieval hit rate, MRR, answer checks (see `eval_set.example.json`) |
+| `rag_eval.py` | Golden-set evaluation: retrieval hit rate, MRR, answer checks — plus `--log-report` for the weekly improvement loop (NOTES §19) |
 | `*.bat` / `*.sh` | The same launchers for Windows / Linux |
-| `install_llama_server.sh` | Linux: fetch the latest llama.cpp server binary (CPU prebuilt; prints CUDA build steps) |
+| `install_llama_server.sh` | Linux: fetch the latest llama.cpp server binary; `--build-cuda` builds a GPU server from source |
 | `run_model.sh` | Linux: start any GGUF with RAG-friendly defaults |
 | `NOTES.md` | Deep documentation of every subsystem |
 
