@@ -101,6 +101,7 @@ RAG system prompt. Every key has a `_help` comment next to it.
 | `rag_proxy.py` | OpenAI-compatible proxy for Copilot chat |
 | `rag_run.py` | Terminal REPL |
 | `smoke_test.py` | Full pipeline health check |
+| `rag_eval.py` | Golden-set evaluation: retrieval hit rate, MRR, answer checks (see `eval_set.example.json`) |
 | `*.bat` / `*.sh` | The same launchers for Windows / Linux |
 | `install_llama_server.sh` | Linux: fetch the latest llama.cpp server binary (CPU prebuilt; prints CUDA build steps) |
 | `run_model.sh` | Linux: start any GGUF with RAG-friendly defaults |

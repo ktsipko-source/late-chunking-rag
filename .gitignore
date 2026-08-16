@@ -7,6 +7,11 @@ vector_cache_*.npz
 *.json.tmp
 *.tmp.npz
 
+# The golden evaluation set and its results describe your private documents.
+# The template (eval_set.example.json) ships; your real set stays local.
+eval_set.json
+eval_results/
+
 # Your private source originals (PDFs etc.) — same reasoning as docs/.
 # The folder itself ships with the repo; only its explanation file is tracked.
 source_docs/*

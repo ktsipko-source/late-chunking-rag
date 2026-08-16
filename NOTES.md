@@ -302,6 +302,8 @@ C:\<your-folder>\
     ├── rag_run.py                    ← ASK (alternative): interactive query REPL (terminal)
     ├── split_docs.py                 ← sync source_docs/ → docs/: split big docs into parts (§5c)
     ├── smoke_test.py                 ← end-to-end pipeline check
+    ├── rag_eval.py                   ← golden-set evaluation: hit@k, MRR, answer checks (§18)
+    ├── eval_set.example.json         ← template — copy to eval_set.json (git-ignored)
     ├── setup_rag.py                  ← one-time dependency installer
     ├── ping_server.py                ← health-check any port
     │
@@ -1477,4 +1479,48 @@ next to ITS OWN shared libraries — copying only the binary keeps the old CPU
 WSL). Model files can load from `/mnt/c/...` (slower first load, then fine).
 WSL uses NAT networking by default: a llama-server running on Windows is NOT
 reachable as `localhost` from inside WSL — run the server inside WSL instead.
+
+---
+
+## 18. Evaluation — measure retrieval, don't guess (`rag_eval.py`)
+
+Retrieval tuning without measurement is guesswork. The harness scores the
+pipeline against a **golden set**: real questions with known-correct sources
+and answer facts. Run it before and after any change to chunking, retrieval
+parameters, or prompts — the numbers tell you whether the change helped.
+
+Setup (one time): copy `eval_set.example.json` to `eval_set.json` and fill it
+with questions about YOUR documents. The set and all results are git-ignored —
+they describe your private content.
+
+```
+run_rag_eval.bat / ./run_rag_eval.sh              # full eval (needs a server)
+python rag_eval.py --retrieval-only               # no server needed
+python rag_eval.py --embed-device cpu             # keep the GPU for the model
+python rag_eval.py --save eval_results/baseline.json
+python rag_eval.py --compare eval_results/baseline.json   # deltas + regressions
+python rag_eval.py --min-hit-rate 0.9 --min-answer-rate 0.8   # gate: exit 1
+```
+
+What it measures:
+
+| Metric | Meaning |
+|--------|---------|
+| hit@k | a correct source is among the top-k retrieved chunks |
+| MRR | mean reciprocal rank of the first correct source (1.0 = always first) |
+| answer pass rate | the answer contains the required facts, none of the forbidden strings, and is not an error |
+| latency | per-question retrieval and answer times |
+
+Tips for a good golden set:
+- Use page markers (`"p0688"`) in `expected_sources` — they survive re-splits;
+  part numbers do not.
+- Include a **grounding control**: a question your documents cannot answer,
+  with `expected_sources: []` and `answer_none_of` set to the hallucination
+  you fear. A grounded pipeline must say "the context does not contain this".
+- 20–50 questions is a good size. Every real question a user once asked and
+  the pipeline got wrong belongs in the set.
+
+The saved JSON records the full config (top_k, min_chunk_tokens, hybrid,
+rerank, model) with every run, so a comparison is always honest about what
+changed.
 

@@ -1,0 +1,31 @@
+{
+  "_comment": "Template for the golden evaluation set. Copy this file to eval_set.json and replace the questions with real questions about YOUR documents. eval_set.json is git-ignored (it describes your private content). Run: python rag_eval.py",
+
+  "_field_help": {
+    "id": "short stable name, shown in reports and used for before/after comparison",
+    "question": "a real question a user would ask",
+    "expected_sources": "substrings of the correct source file name(s); a retrieved chunk matching ANY of them counts as a hit. Use page markers like 'p0688' — they survive re-splits, part numbers do not. Empty list = grounding-control question: retrieval is not scored, only the answer checks run.",
+    "answer_all_of": "every string must appear in the answer (case-insensitive)",
+    "answer_any_of": "at least one must appear (optional)",
+    "answer_none_of": "none may appear (optional) — use for hallucination canaries"
+  },
+
+  "questions": [
+    {
+      "id": "example-command",
+      "question": "How do I cancel a scheduled device reload?",
+      "expected_sources": ["p0688"],
+      "answer_all_of": ["reload cancel"],
+      "answer_any_of": ["Privileged EXEC"],
+      "answer_none_of": []
+    },
+    {
+      "id": "grounding-control",
+      "question": "What is the capital of France?",
+      "expected_sources": [],
+      "answer_all_of": [],
+      "answer_any_of": ["does not", "insufficient", "cannot", "no information", "not contain"],
+      "answer_none_of": ["Paris"]
+    }
+  ]
+}
