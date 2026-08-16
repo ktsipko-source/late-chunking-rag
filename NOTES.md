@@ -1486,6 +1486,28 @@ WSL). Model files can load from `/mnt/c/...` (slower first load, then fine).
 WSL uses NAT networking by default: a llama-server running on Windows is NOT
 reachable as `localhost` from inside WSL — run the server inside WSL instead.
 
+**Native Ubuntu.** Everything above applies unchanged, with one extra step:
+install the NVIDIA driver first (`sudo ubuntu-drivers install`, then reboot;
+`nvidia-smi` must work BEFORE `./install_rag_deps.sh` runs, because that
+script picks the CUDA or CPU torch wheel by probing `nvidia-smi`). The WSL2
+NAT note does not apply. A headless native server is actually the best case:
+no desktop uses the GPU, so the full VRAM belongs to the models.
+
+**Rented GPU VM (IaaS).** The deployment target is an Ubuntu VM with an
+NVIDIA GPU. It is exactly the Native Ubuntu case above: install the driver,
+run `./install_rag_deps.sh` (it picks the CUDA torch wheel), then
+`./install_llama_server.sh --build-cuda`, then the normal split → learn →
+serve → ask flow. A headless GPU VM gives the models the full VRAM.
+Two rules for any rented VM:
+- SECURITY: the proxy has no password and binds to `0.0.0.0`. On a rented VM,
+  bind it to `127.0.0.1` and reach it through an SSH tunnel, or put a
+  firewall in front that allows only your own IPs. Never expose :8090 or
+  :8080 to the open internet as-is.
+- Size the GPU to the model: the weights plus the KV cache must fit VRAM
+  (see §14 for the budget arithmetic). A CPU-only VM also works as a
+  fallback — the scripts auto-pick CPU builds; use a small 7–8B Q4 model
+  there and the streamed watchdog (§4) keeps slow answers alive.
+
 ---
 
 ## 18. Evaluation — measure retrieval, don't guess (`rag_eval.py`)
@@ -1501,12 +1523,17 @@ they describe your private content.
 
 ```
 run_rag_eval.bat / ./run_rag_eval.sh              # full eval (needs a server)
-python rag_eval.py --retrieval-only               # no server needed
-python rag_eval.py --embed-device cpu             # keep the GPU for the model
-python rag_eval.py --save eval_results/baseline.json
-python rag_eval.py --compare eval_results/baseline.json   # deltas + regressions
-python rag_eval.py --min-hit-rate 0.9 --min-answer-rate 0.8   # gate: exit 1
+run_rag_eval.bat --retrieval-only                 # no server needed
+run_rag_eval.bat --log-report                     # the weekly report (§19)
+run_rag_eval.bat --embed-device cpu               # keep the GPU for the model
+run_rag_eval.bat --save eval_results\baseline.json
+run_rag_eval.bat --compare eval_results\baseline.json     # deltas + regressions
+run_rag_eval.bat --min-hit-rate 0.9 --min-answer-rate 0.8 # gate: exit 1
 ```
+
+Both wrappers pass every flag straight to `rag_eval.py` — on Linux replace
+`run_rag_eval.bat` with `./run_rag_eval.sh` (and `\` with `/` in paths), or
+call `python rag_eval.py` directly.
 
 What it measures:
 
@@ -1518,8 +1545,9 @@ What it measures:
 | latency | per-question retrieval and answer times |
 
 Tips for a good golden set:
-- Use page markers (`"p0688"`) in `expected_sources` — they survive re-splits;
-  part numbers do not.
+- Use page markers (`"p0688"`) in `expected_sources` — a marker hits any part
+  whose file-name page range contains that page, so the set survives
+  re-splits with different budgets; part numbers do not.
 - Include a **grounding control**: a question your documents cannot answer,
   with `expected_sources: []` and `answer_none_of` set to the hallucination
   you fear. A grounded pipeline must say "the context does not contain this".

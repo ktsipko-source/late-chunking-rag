@@ -1533,6 +1533,10 @@ class LlamaServerClient:
         # Progress watchdog (rag.json: llm_timeout_s): seconds without ANY
         # streamed data before the server counts as hung. None = wait forever.
         self.timeout_s = timeout_s
+        # Speed of the last generate() call, from the server's own timings:
+        # {"prompt_tps": float, "gen_tps": float} — None until the first call
+        # (or when the server sends no timings). rag_eval.py reports these.
+        self.last_timings: Optional[dict] = None
         print(f"[LLM] Using model: {cfg.display_name} @ {cfg.chat_url}")
 
     def generate(
@@ -1605,6 +1609,13 @@ class LlamaServerClient:
                 if piece:
                     content_parts.append(piece)
                 finish_reason = choice.get("finish_reason") or finish_reason
+                # llama-server sends its timings in the final stream chunk.
+                t = obj.get("timings")
+                if t:
+                    self.last_timings = {
+                        "prompt_tps": round(t.get("prompt_per_second", 0), 1),
+                        "gen_tps": round(t.get("predicted_per_second", 0), 1),
+                    }
             content = "".join(content_parts).strip()
             # Empty answer with a reasoning trace = thinking ate the whole token
             # budget (this server defaults enable_thinking ON at the model level).

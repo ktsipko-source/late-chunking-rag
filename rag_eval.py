@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from datetime import datetime
@@ -122,12 +123,34 @@ def log_report() -> int:
 # Scoring
 # ---------------------------------------------------------------------------
 
+_PAGE_RANGE = re.compile(r"p(\d{2,5})-(\d{2,5})")
+
+
+def _source_matches(src: str, expected: str) -> bool:
+    """True when *expected* names this source. Two forms:
+    - plain substring of the source file name;
+    - a page marker ("p0688" or "688"): hits any split part whose
+      pSSSS-EEEE file-name range CONTAINS that page. This survives
+      re-splits with different token budgets, where part boundaries (and
+      so the exact numbers in the name) move around."""
+    s, e = src.lower(), expected.lower()
+    if e in s:
+        return True
+    m = re.fullmatch(r"p?0*(\d+)", e)
+    if m:
+        page = int(m.group(1))
+        r = _PAGE_RANGE.search(s)
+        if r and int(r.group(1)) <= page <= int(r.group(2)):
+            return True
+    return False
+
+
 def _first_hit_rank(hits, expected_sources: list[str]) -> int:
     """1-based rank of the first retrieved chunk whose source matches any
-    expected substring; 0 = no hit in the retrieved list."""
+    expected entry; 0 = no hit in the retrieved list."""
     for rank, h in enumerate(hits, start=1):
-        src = (h.source_doc or "").lower()
-        if any(e.lower() in src for e in expected_sources):
+        src = h.source_doc or ""
+        if any(_source_matches(src, e) for e in expected_sources):
             return rank
     return 0
 
@@ -226,22 +249,27 @@ def main() -> int:
         rank = _first_hit_rank(hits, exp) if exp else None
 
         ans_pass, reason, answer, t_ans = None, "", "", 0.0
+        gen_tps = None
         if answering:
             t0 = time.monotonic()
             answer = rag.query(q["question"], verbose=False)
             t_ans = time.monotonic() - t0
             ans_pass, reason = _answer_pass(answer, q)
+            if rag.llm_client and rag.llm_client.last_timings:
+                gen_tps = rag.llm_client.last_timings.get("gen_tps")
 
         rows.append({
             "id": qid, "rank": rank, "retrieval_s": round(t_retr, 2),
             "answer_pass": ans_pass, "answer_reason": reason,
             "answer_s": round(t_ans, 1),
+            "gen_tok_s": gen_tps,
             "answer": answer[:500],
         })
         r_mark = "n/a  " if rank is None else (f"rank {rank}" if rank else "MISS")
         a_mark = ("" if ans_pass is None
                   else ("  answer PASS" if ans_pass else f"  answer FAIL ({reason})"))
-        print(f"  [{qid:<24}] {r_mark:<7}{a_mark}")
+        t_mark = f"  {gen_tps} tok/s" if gen_tps else ""
+        print(f"  [{qid:<24}] {r_mark:<7}{a_mark}{t_mark}")
 
     # ---- Aggregate (grounding controls excluded from retrieval scores) ----
     n = len(rows)
@@ -271,6 +299,8 @@ def main() -> int:
             sum(1 for r in answered if r["answer_pass"]) / len(answered), 3)
         summary["avg_answer_s"] = round(
             sum(r["answer_s"] for r in answered) / len(answered), 1)
+        tps = [r["gen_tok_s"] for r in rows if r.get("gen_tok_s")]
+        summary["avg_gen_tok_s"] = round(sum(tps) / len(tps), 1) if tps else None
 
     print("\n================ SUMMARY ================")
     print(f"  retrieval hit@{config.top_k:<3} : {summary['hit_rate']:.0%}")
@@ -278,6 +308,8 @@ def main() -> int:
     if summary["answer_pass_rate"] is not None:
         print(f"  answer pass rate  : {summary['answer_pass_rate']:.0%}")
         print(f"  avg answer time   : {summary['avg_answer_s']}s")
+        if summary.get("avg_gen_tok_s"):
+            print(f"  avg generation    : {summary['avg_gen_tok_s']} tok/s")
     print(f"  avg retrieval time: {summary['avg_retrieval_s']}s")
 
     # ---- Compare ----

@@ -4,7 +4,7 @@
   "_field_help": {
     "id": "short stable name, shown in reports and used for before/after comparison",
     "question": "a real question a user would ask",
-    "expected_sources": "substrings of the correct source file name(s); a retrieved chunk matching ANY of them counts as a hit. Use page markers like 'p0688' — they survive re-splits, part numbers do not. Empty list = grounding-control question: retrieval is not scored, only the answer checks run.",
+    "expected_sources": "each entry is a substring of the correct source file name OR a page marker like 'p0688' — a page marker hits any split part whose pSTART-pEND file-name range contains that page, so the set survives re-splits with different budgets. A retrieved chunk matching ANY entry counts as a hit. Empty list = grounding-control question: retrieval is not scored, only the answer checks run.",
     "answer_all_of": "every string must appear in the answer (case-insensitive)",
     "answer_any_of": "at least one must appear (optional)",
     "answer_none_of": "none may appear (optional) — use for hallucination canaries"
