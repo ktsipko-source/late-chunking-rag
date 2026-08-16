@@ -1,0 +1,530 @@
+"""
+rag_proxy.py  -  Make VSCode Copilot chat answer from YOUR documents
+=====================================================================
+A tiny OpenAI-compatible proxy that sits between GitHub Copilot's chat and
+your local llama-server, and injects RAG document context on every message.
+
+    Copilot chat  ->  rag_proxy.py (:8090)  ->  llama-server (:8080)
+                       |
+                       +-- embeds your question with bge-m3
+                       +-- searches vector_cache_bge-m3.npz
+                       +-- prepends the retrieved chunks to your message
+
+So you keep using the Copilot chat box exactly as before, but now the model
+sees the relevant pieces of your docs/ folder. No terminal, no commands.
+
+SETUP (one time):
+    1. Run this in a terminal and leave it open:   python rag_proxy.py
+    2. In VSCode settings.json change:
+         "github.copilot.llm-gateway.serverUrl": "http://localhost:8090/v1"
+       (was :8080 -> now :8090, the proxy)
+    3. Reload VSCode. Ask questions in the Copilot chat as usual.
+
+The real llama-server still runs on :8080 — the proxy forwards to it.
+Your docs/ folder and vector cache are loaded the same way rag_run.py does.
+"""
+
+import os
+# The proxy runs ALONGSIDE llama-server on the same GPU. By DEFAULT we hide the
+# GPU entirely so the bge-m3 embedder loads on CPU and leaves all VRAM for the
+# server: a large-context model can leave <1 GB free, while bge-m3 wants ~1.1 GB,
+# and loading it on CUDA would starve the server and make generations hang/abort
+# (see NOTES.md §14). Embedding one short query on CPU is sub-second.
+#
+# EXCEPTION: when reranking is on AND rerank_device asks for the GPU, we keep the
+# GPU VISIBLE so that ONLY the small (~1.2 GB fp16) cross-encoder reranker uses
+# it — the much larger embedder is still pinned to CPU (config.embed_device set
+# below). The reranker self-heals back to CPU if the GPU runs out of memory at
+# runtime. This decision MUST be made before torch is imported (below).
+import json as _json
+from pathlib import Path as _Path
+
+
+def _rerank_wants_gpu() -> bool:
+    try:
+        p = _Path(__file__).parent / "rag.json"
+        d = _json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        return (bool(d.get("rerank", True))
+                and (d.get("rerank_device") or "auto").lower() in ("auto", "cuda"))
+    except Exception:
+        return False
+
+
+_GPU_FOR_RERANK = _rerank_wants_gpu()
+if not _GPU_FOR_RERANK:
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"   # CPU-only: hide all GPUs
+
+import json
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import requests
+
+from late_chunking_rag import (
+    LateChunkingRAGPipeline, RagConfig, CONFIG_PATH, cache_path_for,
+)
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+PROXY_PORT = 8090   # the port Copilot will point at (NOT 8080)
+# Bind address:
+#   "0.0.0.0"   = reachable from OTHER devices on your LAN (remote access).
+#   "127.0.0.1" = THIS PC only (most private). Change back to this to lock it down.
+# NOTE: 0.0.0.0 has NO password — anyone on your local network who reaches this
+# port can query your docs and model. Keep it on a trusted network, and a
+# Windows Firewall inbound rule for TCP 8090 (Private profile) must allow it.
+PROXY_HOST = "0.0.0.0"
+
+config = RagConfig.load(CONFIG_PATH)
+if _GPU_FOR_RERANK:
+    # GPU stays visible for the reranker only: pin the big embedder to CPU and
+    # let the reranker prefer CUDA (it auto-falls back to CPU on OOM).
+    config.embed_device = "cpu"
+    if not config.rerank_device:
+        config.rerank_device = "auto"
+UPSTREAM_HOST = "localhost" if config.host in ("0.0.0.0", "") else config.host
+
+def _pick_upstream_port():
+    """Probe the primary port, then each fallback_port — the same list
+    rag_run.py uses — and return (port, is_live). This makes fallback_ports
+    honest for the proxy too; previously the config promised a failover the
+    proxy never delivered. If nothing answers yet (e.g. the proxy was started
+    before the model), default to the primary port so requests 502 with a
+    clear message until the server comes up."""
+    for port in [config.port, *config.fallback_ports]:
+        try:
+            requests.get(f"http://{UPSTREAM_HOST}:{port}/v1/models", timeout=1.5)
+            return port, True
+        except requests.RequestException:
+            continue
+    return config.port, False
+
+_UPSTREAM_PORT, _UPSTREAM_LIVE = _pick_upstream_port()
+UPSTREAM = f"http://{UPSTREAM_HOST}:{_UPSTREAM_PORT}"   # the real llama-server
+
+# Best-effort LAN IP, just for a friendly "point your other device here" line.
+import socket as _socket
+def _lan_ip() -> str:
+    try:
+        s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80)); ip = s.getsockname()[0]; s.close()
+        return ip
+    except Exception:
+        return "<this-PC-IP>"
+
+print("=" * 64)
+print("  RAG proxy for Copilot chat")
+print("=" * 64)
+if PROXY_HOST == "0.0.0.0":
+    print(f"  Listening on : 0.0.0.0:{PROXY_PORT}  (LAN-reachable)")
+    print(f"  This PC      : http://localhost:{PROXY_PORT}/v1")
+    print(f"  Other devices: http://{_lan_ip()}:{PROXY_PORT}/v1   <- point remote Copilot here")
+    print(f"  WARNING      : no password — trusted network only.")
+else:
+    print(f"  Listening on : http://localhost:{PROXY_PORT}/v1   <- point Copilot here (local only)")
+print(f"  Forwarding to: {UPSTREAM}/v1   (your real llama-server)")
+if not _UPSTREAM_LIVE:
+    print(f"  NOTE         : nothing answered on {config.port} or "
+          f"{config.fallback_ports or '[]'} yet — using {config.port}; "
+          f"start a run-*.bat / ./run_model.sh and it'll connect.")
+elif _UPSTREAM_PORT != config.port:
+    print(f"  NOTE         : primary {config.port} was down — fell back to "
+          f"{_UPSTREAM_PORT}.")
+print("=" * 64)
+
+# ---------------------------------------------------------------------------
+# Build the RAG pipeline (embedder + vector store), same startup as rag_run.py
+# ---------------------------------------------------------------------------
+print("Loading embedding model + vector cache ...", flush=True)
+rag = LateChunkingRAGPipeline(config)
+
+# Warm the reranker now (it loads lazily) so the first chat query isn't slowed
+# by a cold model load. Prints its own [Reranker] status, incl. device + any
+# CUDA->CPU fallback.
+if config.rerank:
+    print("Loading reranker ...", flush=True)
+    _ = rag.reranker
+
+# Shared vector cache (same path logic as rag_run.py / rag_learn.py)
+CACHE_FILE = cache_path_for(config)
+
+if rag.store.load_cache(CACHE_FILE, quiet=True):
+    for c in rag.store._chunks:
+        if c.source_path and c.source_mtime:
+            rag._ingested_docs[c.source_path] = c.source_mtime
+    print(f"[Cache] Restored {len(rag.store._chunks)} chunks from {CACHE_FILE.name}")
+
+# Pick up any new/changed files in docs/ and persist
+new_files = rag.ingest_configured_docs()
+rag.prune_missing()
+if new_files and rag.store._chunks:
+    rag.store.save_cache(CACHE_FILE, quiet=True)
+
+# Connect the pipeline's own LLM client to the upstream server. It powers the
+# multi-query / conversation-aware rewrite step (one short LLM call per
+# question). If the model isn't up yet, retrieval simply skips expansion and
+# _inject_rag retries the connection on each question.
+if config.multi_query:
+    if rag.connect():
+        print(f"[MultiQuery] ON — questions are rewritten by "
+              f"{rag.llm_client.cfg.display_name} before retrieval.")
+    else:
+        print("[MultiQuery] Model not up yet — will connect on the first question.")
+
+print(f"[Ready] {len(rag.store._chunks)} chunks searchable. "
+      f"Type questions in the Copilot chat box.\n")
+
+# Torch inference is not thread-safe; serialise the embed step.
+_embed_lock = threading.Lock()
+
+
+def _qwen_thinking_model(model_id: str) -> bool:
+    """True only for Qwen3/Qwopus ids (whose chat template has an
+    enable_thinking switch); reasoning models and everything else are skipped.
+    Mirrors LateChunkingRAGPipeline._model_understands_no_think()."""
+    mid = (model_id or "").lower()
+    if any(x in mid for x in ("deepseek", "r1", "qwq")):
+        return False
+    return ("qwen3" in mid) or ("qwopus" in mid)
+
+
+def _refresh_docs() -> None:
+    """Embed NEW or CHANGED files in docs/ and drop deleted ones, so knowledge
+    added while the proxy is running becomes searchable on the next question —
+    no restart needed. mtime-aware: unchanged files are skipped (cheap)."""
+    with _embed_lock:
+        changed = rag.ingest_configured_docs(quiet=True)
+        gone = rag.prune_missing()
+    if changed or gone:
+        if rag.store._chunks:
+            rag.store.save_cache(CACHE_FILE, quiet=True)
+        elif CACHE_FILE.exists():
+            CACHE_FILE.unlink()
+        if changed:
+            print(f"[RAG] Embedded {changed} new/changed file(s) "
+                  f"-> {len(rag.store._chunks)} chunks now searchable")
+        for name in gone:
+            print(f"[RAG] Dropped (file removed from docs/): {name}")
+
+
+# ---------------------------------------------------------------------------
+# RAG injection
+# ---------------------------------------------------------------------------
+def _last_user_text(messages: list) -> tuple[int, str]:
+    """Index of the last user message and its plain text (handles the
+    OpenAI 'content can be a list of parts' multimodal shape)."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            content = messages[i].get("content")
+            if isinstance(content, str):
+                return i, content
+            if isinstance(content, list):
+                texts = [p.get("text", "") for p in content
+                         if isinstance(p, dict) and p.get("type") == "text"]
+                return i, "\n".join(t for t in texts if t)
+            return i, ""
+    return -1, ""
+
+
+# Copilot wraps the chat with machinery we should NOT treat as a question:
+# pasted file context, and internal "housekeeping" calls like generating a
+# chat title. We skip RAG for those, and we embed the user's REAL question
+# (not pasted file contents) so retrieval stays on-topic.
+_ATTACH_RE = re.compile(r"<attachments>.*?</attachments>", re.DOTALL | re.IGNORECASE)
+_OPENFILE_RE = re.compile(r"This is the currently open file:.*", re.DOTALL | re.IGNORECASE)
+_UTILITY_MARKERS = (
+    "reply with a title",
+    "a title for the chat",
+    "title for this conversation",
+    "summarize the conversation",
+    "concise, short title",
+    "short, descriptive title",
+)
+
+
+def _is_utility(text: str) -> bool:
+    """True for Copilot's internal calls (chat-title/summary generation) where
+    document context is irrelevant and should not be injected."""
+    low = text.lower()
+    return any(m in low for m in _UTILITY_MARKERS)
+
+
+# --- Human-friendly page citations -----------------------------------------
+# Chunks come from docs/<DocName>/part_NN_pSTART-END.md. We cite as
+# "<DocName>, p. N" so answers point at a real page instead of an internal
+# chunk id. The exact page is read from the [Page N] markers inside the chunk
+# text when present (precise), else from the file's pSTART-END range.
+_PAGE_MARK_RE  = re.compile(r"\[Page (\d+)\]")
+_PART_PAGES_RE = re.compile(r"_p(\d+)-(\d+)", re.IGNORECASE)
+
+
+def _doc_title(hit) -> str:
+    """Original document name = the part file's parent folder (docs/<DocName>/),
+    underscores turned back into spaces."""
+    try:
+        parent = Path(hit.source_path).parent.name
+    except Exception:
+        parent = ""
+    name = parent or Path(hit.source_doc or "").stem
+    return name.replace("_", " ").strip() or "document"
+
+
+def _page_ref(hit) -> str:
+    """'p. N' (single) or 'pp. A–B' (range), or '' when no page info exists."""
+    pages = [int(n) for n in _PAGE_MARK_RE.findall(hit.text or "")]
+    if pages:
+        lo, hi = min(pages), max(pages)
+    else:
+        m = _PART_PAGES_RE.search(hit.source_doc or "")
+        if not m:
+            return ""
+        lo, hi = int(m.group(1)), int(m.group(2))
+    return f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}"
+
+
+def _cite(hit) -> str:
+    """Citation label for a chunk, e.g. 'CLI guide X.X, p. 630'."""
+    title, pg = _doc_title(hit), _page_ref(hit)
+    return f"{title}, {pg}" if pg else title
+
+
+def _clean_query(text: str) -> str:
+    """Strip Copilot's wrapper (attachments, open-file dump) so we embed the
+    user's actual words, not pasted file contents. Falls back to the original
+    if stripping leaves nothing."""
+    t = _ATTACH_RE.sub(" ", text)
+    t = _OPENFILE_RE.sub(" ", t)
+    t = t.strip()
+    return t or text.strip()
+
+
+def _history_for(messages: list, last_idx: int) -> list[tuple[str, str]]:
+    """Conversation turns BEFORE the last user message, as (role, text) pairs
+    for the query-rewrite step. Copilot wrappers are stripped, each turn is
+    capped at 300 chars, and only the last 6 turns are kept — enough to
+    resolve 'it'/'that' without bloating the rewrite prompt. Our own injected
+    '### Document excerpts' preambles from earlier turns are cut off too."""
+    hist: list[tuple[str, str]] = []
+    for m in messages[:last_idx]:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(p.get("text", "") for p in content
+                               if isinstance(p, dict) and p.get("type") == "text")
+        text = _clean_query(str(content or ""))
+        # Drop a previous injection preamble — keep only the question after it.
+        marker = "### Question\n"
+        if marker in text:
+            text = text.split(marker, 1)[1]
+        text = text.strip()[:300]
+        if text:
+            hist.append((role, text))
+    return hist[-6:]
+
+
+def _inject_rag(body: dict) -> dict:
+    """Embed the last user message, retrieve top-k chunks, and prepend them to
+    that message so the model answers from the documents. Returns the modified
+    request body. If the store is empty or no user text, the body is unchanged."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body
+
+    # Disable Qwen3/Qwopus chain-of-thought on EVERY request (including the
+    # utility/passthrough ones below) so a short-budget call like chat-title
+    # generation can't spend its whole budget thinking and return empty.
+    # Never touches the prompt text.
+    if config.no_think and _qwen_thinking_model(body.get("model", "")):
+        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+
+    idx, raw_query = _last_user_text(messages)
+    if idx < 0 or not raw_query.strip():
+        return body
+
+    # Skip RAG for Copilot's internal housekeeping (e.g. chat-title generation).
+    if _is_utility(raw_query):
+        print("[RAG] skip — Copilot utility request (e.g. title); passthrough")
+        return body
+
+    # Pick up any knowledge added to docs/ since the last question.
+    _refresh_docs()
+    if not rag.store._chunks:
+        return body
+
+    # Embed the user's ACTUAL words (strip pasted attachments / open-file dumps),
+    # capped so a huge paste can't dominate or trip the 8192-token truncation.
+    query = _clean_query(raw_query)[:2000]
+
+    # Keep the pipeline's LLM client alive for the query-rewrite step: connect
+    # if the model came up after proxy start, refresh if it was swapped.
+    if config.multi_query:
+        if rag.llm_client is None:
+            rag.connect()
+        else:
+            rag.refresh_connection()
+
+    # Conversation turns before this question let the rewrite step resolve
+    # follow-ups like "and how do I delete it?" into standalone queries.
+    history = _history_for(messages, idx)
+
+    # Single retrieval path (expand -> embed -> hybrid search per variant ->
+    # RRF fuse -> optional cross-encoder rerank -> top_k). Held under the lock
+    # because the embedder and the reranker must not overlap across threads.
+    with _embed_lock:
+        hits = rag.retrieve(query, history=history)
+    if not hits:
+        return body
+
+    context = "\n\n---\n\n".join(
+        f"[Source: {_cite(h)}]\n{h.text}" for h in hits
+    )
+    # Permissive grounding: use the docs when relevant, but DON'T force it —
+    # otherwise plain chat like "how are you?" gets refused as "not in the docs".
+    preamble = (
+        "You have access to excerpts from the user's own documents (below). "
+        "If the question relates to them, answer using these excerpts. "
+        "If the question is NOT about these documents, just answer normally and "
+        "ignore them.\n"
+        "Each excerpt starts with a [Source: <document>, p. <page>] line. When a "
+        "statement comes from an excerpt, cite it inline in parentheses using "
+        "that page reference, e.g. (CLI guide X.X, p. 630). Use ONLY this "
+        "page-style form — never output chunk numbers, filenames, or bracketed "
+        "[Source: ...] tags verbatim.\n"
+        "The excerpts are the most relevant slices of a larger corpus, not the "
+        "whole document. If asked to list or enumerate everything (e.g. \"all "
+        "commands\"), do NOT refuse or ask for the full document — answer from "
+        "what the excerpts contain, present it clearly, and note it is a partial "
+        "list drawn from the retrieved excerpts.\n\n"
+        "### Document excerpts\n"
+        f"{context}\n\n"
+        "### Question\n"
+    )
+
+    # Rebuild the user message with the context prepended to the text.
+    orig = messages[idx].get("content")
+    if isinstance(orig, list):
+        new_parts, injected = [], False
+        for p in orig:
+            if (not injected and isinstance(p, dict)
+                    and p.get("type") == "text"):
+                p = {**p, "text": preamble + p.get("text", "")}
+                injected = True
+            new_parts.append(p)
+        if not injected:
+            new_parts.insert(0, {"type": "text", "text": preamble})
+        messages[idx] = {**messages[idx], "content": new_parts}
+    else:
+        messages[idx] = {**messages[idx], "content": preamble + str(orig or "")}
+
+    print(f"[RAG] injected {len(hits)} chunk(s) for: {query[:70]!r}")
+    return body
+
+
+# ---------------------------------------------------------------------------
+# HTTP proxy
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass  # quiet; we print our own RAG lines
+
+    def _proxy_get(self):
+        url = UPSTREAM + self.path
+        try:
+            r = requests.get(url, timeout=30)
+        except requests.RequestException as e:
+            self.send_error(502, f"upstream unreachable: {e}")
+            return
+        self.send_response(r.status_code)
+        self.send_header("Content-Type",
+                         r.headers.get("Content-Type", "application/json"))
+        self.send_header("Content-Length", str(len(r.content)))
+        self.end_headers()
+        self.wfile.write(r.content)
+
+    def do_GET(self):
+        self._proxy_get()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+
+        # Only chat completions get RAG; anything else is forwarded as-is.
+        if self.path.rstrip("/").endswith("/chat/completions"):
+            try:
+                body = json.loads(raw or b"{}")
+                body = _inject_rag(body)
+                raw = json.dumps(body).encode("utf-8")
+            except Exception as e:
+                print(f"[RAG] injection skipped ({e}); forwarding unchanged")
+
+        stream = False
+        try:
+            stream = bool(json.loads(raw or b"{}").get("stream"))
+        except Exception:
+            pass
+
+        url = UPSTREAM + self.path
+        headers = {"Content-Type": "application/json"}
+        try:
+            up = requests.post(url, data=raw, headers=headers,
+                               stream=stream, timeout=600)
+        except requests.RequestException as e:
+            self.send_error(502, f"upstream unreachable: {e}")
+            return
+
+        if stream:
+            # No Content-Length on a stream, so the client must detect the end
+            # by the socket closing. Force close (HTTP/1.1 defaults to
+            # keep-alive, which would hang the client forever).
+            self.close_connection = True
+            self.send_response(up.status_code)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for chunk in up.iter_content(chunk_size=None):
+                    if chunk:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except ConnectionError:
+                # Remote client closed the stream early (cancelled request, or a
+                # title/utility passthrough it didn't wait for). Benign on Windows
+                # this surfaces as ConnectionAbortedError [WinError 10053].
+                pass
+        else:
+            content = up.content
+            self.send_response(up.status_code)
+            self.send_header("Content-Type",
+                             up.headers.get("Content-Type", "application/json"))
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            try:
+                self.wfile.write(content)
+            except ConnectionError:
+                pass
+
+
+def main():
+    server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), Handler)
+    print(f"[Proxy] Up on {PROXY_HOST}:{PROXY_PORT}. Ask in the Copilot chat box. "
+          f"Ctrl+C to stop.\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[Proxy] Stopped.")
+
+
+if __name__ == "__main__":
+    main()

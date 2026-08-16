@@ -1,0 +1,45 @@
+# ─────────────────────────────────────────────────────────────
+# Generated vector cache — regenerable, and it embeds your document
+# TEXT (incl. any personal/sensitive data). Never commit it.
+# ─────────────────────────────────────────────────────────────
+vector_cache_*.json
+vector_cache_*.npz
+*.json.tmp
+*.tmp.npz
+
+# Your private source originals (PDFs etc.) — same reasoning as docs/.
+# The folder itself ships with the repo; only its explanation file is tracked.
+source_docs/*
+!source_docs/.gitkeep
+split_state.json
+
+# Your private documents — never committed. split_docs.py re-creates docs/
+# from source_docs/ on any machine, so the contents do not belong in git.
+docs/*
+!docs/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Logs / temp
+*.log
+*.tmp
+
+# Local model folders (if you ever drop one in the project)
+models/
+
+# Linux: virtualenv and the downloaded llama.cpp server
+llama-cpp/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Claude Code local (machine-specific) settings — never commit workstation paths
+.claude/

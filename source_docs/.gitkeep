@@ -1,0 +1,4 @@
+# Put your original documents here (PDF, Word, HTML, Markdown, text ...).
+# Then run run_split_docs.bat (Windows) or ./run_split_docs.sh (Linux).
+# The splitter writes embeddable parts to docs/ for you.
+# Files in this folder are git-ignored on purpose - they are your private data.

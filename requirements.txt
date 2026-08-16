@@ -1,0 +1,24 @@
+# Late Chunking RAG Pipeline – Python dependencies
+# Install with:  pip install -r requirements.txt
+
+# Deep learning
+torch>=2.6.0          # install via: pip install torch --index-url https://download.pytorch.org/whl/cu124
+torchvision
+
+# Hugging Face
+transformers>=5.0
+accelerate
+einops
+
+# Core utilities
+numpy
+requests
+tqdm
+
+# Document loaders
+pypdf                  # PDF text extraction
+beautifulsoup4         # HTML parsing
+lxml                   # HTML parser backend for bs4
+python-docx            # .docx support (optional)
+Pillow                 # image handling (required for image OCR + multimodal)
+pytesseract            # OCR for images (optional – also needs Tesseract binary)

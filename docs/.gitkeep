@@ -1,0 +1,5 @@
+# This folder holds the embeddable parts of your documents.
+# split_docs.py fills it from source_docs/ - do not edit those parts by hand.
+# You can also drop small ready-to-embed files (MD, TXT ...) directly here.
+# The pipeline ingests this folder automatically.
+# Files in this folder are git-ignored on purpose - they are your private data.

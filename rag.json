@@ -1,0 +1,62 @@
+{
+  "_comment": "Single source of truth for the RAG pipeline. Model-agnostic: it connects to WHATEVER llama-server is running on the configured host/port and introspects it live (/v1/models + /props). No bat files are parsed. Start any run-*.bat, then run: python rag_run.py",
+
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+
+  "embed_model": "BAAI/bge-m3",
+  "_embed_model_help": "HF id (downloads/caches on first use) OR a local folder path. embed_model_path (below) overrides this if set.",
+
+  "embed_model_path": null,
+  "_embed_model_path_help": "Absolute path to a local model folder, e.g. C:\\\\models\\\\bge-m3. When set, the model loads from disk and never contacts Hugging Face.",
+
+  "embed_local_only": false,
+  "_embed_local_only_help": "true = load from local/cache only, no network (use after the model is downloaded once, or on offline machines).",
+
+  "max_embed_tokens": 8192,
+
+  "chunk_granularity": "sentence",
+  "top_k": 15,
+  "_top_k_help": "Chunks sent to the LLM per query. With rerank on, this is the number KEPT after the cross-encoder re-scores the larger rerank_candidates pool — so 15 reranked chunks beat 30 raw ones. With rerank off, it's the raw retrieval count. Small/tabular docs rank numeric rows low against plain-English questions, so don't set it too low; the pipeline auto-trims to fit the context window, so a generous value is safe.",
+
+  "multi_query": true,
+  "_multi_query_help": "true = one short LLM call rewrites each question into a standalone search query (resolving 'it'/'that' from the chat history — conversation-aware retrieval) plus multi_query_variants alternative phrasings; every variant searches the store and the rankings are fused with RRF before reranking. Big recall win for follow-up questions and for questions whose wording differs from the document's. Costs ~1-3 s per question on local hardware. false = single-query retrieval (original behaviour).",
+
+  "multi_query_variants": 2,
+  "_multi_query_variants_help": "How many alternative phrasings the rewrite step asks for, on top of the standalone rewrite. 2 is a good default; 0 keeps only the standalone rewrite (still conversation-aware).",
+
+  "hybrid": true,
+  "_hybrid_help": "true = fuse dense (cosine over bge-m3 embeddings) with a BM25 lexical ranking via Reciprocal Rank Fusion. Adds exact-term matching for codes, identifiers, API names and part numbers that dense embeddings under-rank, with no extra model/VRAM/network. false = dense-only (original behaviour).",
+
+  "rerank": true,
+  "_rerank_help": "true = second-stage cross-encoder reranking. Hybrid search first fetches a larger pool (rerank_candidates), bge-reranker-v2-m3 scores each (query, chunk) pair jointly, and the top_k best survive into the LLM context. Big precision win — it stops section titles / keyword look-alikes from outranking the chunks that actually answer the question. Costs one extra model (~2.3 GB, ~1.2 GB in fp16 on GPU; downloaded/cached on first use) and a few ms per query. Set false to use first-stage retrieval only.",
+
+  "rerank_model": "BAAI/bge-reranker-v2-m3",
+  "rerank_model_path": null,
+  "_rerank_model_path_help": "Absolute path to a local reranker folder; when set it loads from disk and never contacts Hugging Face. rerank_local_only forces local/cache-only without a path.",
+  "rerank_local_only": false,
+
+  "rerank_device": "auto",
+  "_rerank_device_help": "Where the reranker runs: 'auto' = GPU when one is visible, else CPU; 'cuda' = force GPU; 'cpu' = force CPU. In the proxy, 'auto'/'cuda' keep the GPU visible for the reranker ONLY (~1.2 GB fp16) while the embedder stays on CPU; the reranker auto-falls back to CPU if the GPU runs out of memory. GPU reranks ~90 candidates in <0.2s; CPU takes a few seconds, so on CPU lower rerank_candidates to ~20-30.",
+
+  "rerank_candidates": 90,
+  "_rerank_candidates_help": "Size of the first-stage candidate pool fed to the reranker before it trims to top_k. Larger = more chances to surface the right chunk (slightly slower). 60-120 is a good range.",
+
+  "docs_dir": "docs",
+  "doc_paths": [],
+  "doc_glob": null,
+
+  "generation": {
+    "max_tokens": 512,
+    "temperature": null,
+    "top_p": null,
+    "top_k": null
+  },
+
+  "no_think": true,
+  "_no_think_help": "true = skip the model's chain-of-thought for fast, direct RAG answers (recommended). Sent as chat_template_kwargs.enable_thinking=false, so it never touches the system prompt and cannot affect RAG grounding/citations. This is the only method that actually disables thinking on the Qwen3.6 server; the legacy '/no_think' token does NOT. Only sent for Qwen3/Qwopus; reasoning models (DeepSeek-R1, QwQ) and all others are left alone. Requires the server started with --jinja (yours is). Set false to let thinking models reason out loud.",
+
+  "system_prompt": "You are a precise technical assistant in a Late Chunking RAG pipeline.\n\n## Retrieval Context\nPassages below were embedded using Late Chunking — the full document was encoded in one transformer forward pass, so every chunk carries complete document-level context including resolved co-references.\n\n## Step-by-Step Reasoning Protocol\n1. READ all provided chunks carefully.\n2. IDENTIFY which chunk(s) directly answer the question.\n3. SYNTHESISE a grounded answer using only retrieved evidence.\n4. CITE sources inline: [Chunk N | filename].\n5. FLAG conflicts if chunks contradict each other.\n6. CONFIDENCE: HIGH (direct evidence) / MEDIUM (partial) / LOW (inferred).\n\n## Hard Rules\n- Do NOT use knowledge outside the provided context.\n- If context is insufficient, state exactly what is missing.\n- For specifications: reproduce exact values, identifiers, and units.\n- Lead with a 1-3 sentence direct answer, then supporting evidence."
+}

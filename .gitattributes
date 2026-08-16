@@ -1,0 +1,9 @@
+# Cross-platform line endings: shell scripts MUST be LF (bash rejects CRLF),
+# batch files MUST be CRLF (cmd.exe mis-parses LF labels). Everything else
+# normalizes to LF in the repo and checks out per-platform.
+* text=auto
+*.sh text eol=lf
+*.bat text eol=crlf
+*.pdf binary
+*.png binary
+*.gguf binary
