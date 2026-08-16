@@ -383,6 +383,7 @@ Everything is configured in one file, `RAG_project\rag.json`:
 | `min_chunk_tokens` | chunks shorter than this merge into the next chunk — stops title-only chunks from outranking real content; `0` = off; changing it re-embeds once |
 | `retrieval_log` | write one JSON line per question to `retrieval_log.jsonl` (local, git-ignored) — see §19 |
 | `agentic_retry` / `retry_min_score` | one extra retrieval pass with LLM-written search terms when the reranker's best score is below the threshold — see §19 |
+| `neighbor_chunks` | each retrieved chunk brings N same-document neighbors into the LLM context (ranking untouched) — see §20; `0` = off |
 | `hybrid` | `true` → fuse dense cosine with a BM25 lexical ranking (see §5d); `false` → dense-only |
 | `generation.*` | `null` → use the server's own defaults from `/props` |
 | `llm_timeout_s` | progress watchdog: max silence between streamed tokens before the server counts as hung — total answer time is unlimited; `null` = wait forever |
@@ -1596,6 +1597,37 @@ Strong questions never enter the branch, so they pay zero cost. The retry
 costs one short LLM call plus one retrieval pass, only on weak questions.
 Both features measure cleanly: `rag_eval.py --compare` before/after, and the
 `retried` flag in the log shows how often real questions need it.
+
+---
+
+## 20. Neighbor expansion — chunks travel with their neighbors
+
+**The failure this fixes** (found by the golden set, root-caused by chunk
+forensics): sentence-level chunking fragments a manual section. For the
+question *"How do I reset the statistics collected for mirrored ports?"*,
+retrieval correctly found the section 16.28 fragment that matches the
+question semantically — "All monitored statistics are cleared. Command
+Mode: Privileged EXEC" — but that fragment does not contain the command
+NAME. The Syntax line (`clear switchport monitor [interface-id-list]`)
+sits one chunk earlier and was never retrieved. The model, seeing the
+description without the name, invented a plausible command with HIGH
+confidence.
+
+**The fix** (`"neighbor_chunks": 1`): every retrieved chunk brings its N
+immediate neighbors from the same document into the LLM context — the
+Syntax line now travels with its description. Three properties:
+
+- Retrieval RANKING is untouched: neighbors only widen what the model
+  reads, so eval metrics stay comparable across versions.
+- The context-window auto-trim still drops the worst-ranked material
+  first (neighbors are grouped with their hit, best ranks first).
+- Both front ends get it: the terminal path and the Copilot proxy share
+  `retrieve_for_context()`.
+
+**Measured** (23-question golden set, vs the pre-feature reference):
+the failing question went FAIL → PASS with the verbatim command; MRR
+0.803 → 0.836; answers 95% → 96%; cost +2.8 s per answer (larger
+context). Set `"neighbor_chunks": 0` to restore the old behaviour.
 
 ### The weekly improvement loop
 

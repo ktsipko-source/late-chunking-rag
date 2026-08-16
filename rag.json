@@ -30,6 +30,9 @@
 
   "agentic_retry": true,
   "retry_min_score": 0.0,
+
+  "neighbor_chunks": 1,
+  "_neighbor_chunks_help": "Each retrieved chunk brings this many immediate neighbors (same document, chunk index ± N) into the LLM context. Sentence chunks fragment manual sections — the fragment that matches the question often lacks the command name that sits in the Syntax line one chunk earlier. Ranking is untouched; only the context widens. 0 = off.",
   "_agentic_retry_help": "true = when the reranker judges even the best chunk as weak (top score below retry_min_score, a raw cross-encoder logit where 0.0 is the relevant/irrelevant line), ONE extra LLM call writes alternative search terms and retrieval runs again; the better-scoring result wins. Strong questions never pay the cost. false = single fixed retrieval pass.",
 
   "multi_query": true,

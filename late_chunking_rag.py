@@ -253,6 +253,16 @@ class RagConfig:
     agentic_retry: bool = True
     retry_min_score: float = 0.0
 
+    # --- neighbor expansion: send retrieved chunks WITH their neighbors ---
+    # Sentence-level chunks fragment a manual section: the fragment that
+    # matches the question semantically ("clears all monitored statistics,
+    # Privileged EXEC mode") is often NOT the fragment that carries the
+    # command name (the Syntax line sits one chunk earlier). Each retrieved
+    # chunk therefore brings its N immediate neighbors from the same
+    # document into the LLM context. Retrieval RANKING is untouched — this
+    # only widens what the model reads. 0 = off.
+    neighbor_chunks: int = 1
+
     # --- multi-query + conversation-aware retrieval ---
     # When on (and an LLM is connected), ONE small LLM call rewrites the user's
     # question into a standalone search query (resolving "it"/"that" from the
@@ -342,6 +352,7 @@ class RagConfig:
             retrieval_log=bool(data.get("retrieval_log", True)),
             agentic_retry=bool(data.get("agentic_retry", True)),
             retry_min_score=float(data.get("retry_min_score", 0.0)),
+            neighbor_chunks=int(data.get("neighbor_chunks", 1)),
             rerank=bool(data.get("rerank", True)),
             rerank_model=data.get("rerank_model", cls.rerank_model),
             rerank_model_path=data.get("rerank_model_path"),
@@ -1272,6 +1283,27 @@ class InMemoryVectorStore:
             self._chunks[i].score = float(rrf[i])
         return [self._chunks[i] for i in top_indices]
 
+    def expand_with_neighbors(self, hits: list["TextChunk"],
+                              radius: int = 1) -> list["TextChunk"]:
+        """Return *hits* with each chunk's same-document neighbors
+        (index ± radius) inserted around it — best-rank groups first,
+        duplicates skipped. This widens what the LLM reads, so a Syntax line
+        split from its description travels with it. Retrieval ranking itself
+        is untouched; the caller's order is preserved group by group, so the
+        context-window trim still drops the worst-ranked material first."""
+        if radius <= 0 or not hits:
+            return hits
+        by_key = {(c.source_doc, c.index): c for c in self._chunks}
+        seen: set[int] = set()
+        out: list[TextChunk] = []
+        for h in hits:
+            for i in range(h.index - radius, h.index + radius + 1):
+                c = by_key.get((h.source_doc, i))
+                if c is not None and id(c) not in seen:
+                    seen.add(id(c))
+                    out.append(c)
+        return out
+
     def save_cache(self, path: Path, quiet: bool = False) -> None:
         """
         Persist the store as a compressed .npz: one packed float32 [N, D]
@@ -1995,6 +2027,20 @@ class LateChunkingRAGPipeline:
         except Exception:
             pass
 
+    def retrieve_for_context(
+        self,
+        query: str,
+        history: Optional[list[tuple[str, str]]] = None,
+    ) -> list["TextChunk"]:
+        """retrieve() plus neighbor expansion — the chunk list meant for the
+        LLM context. query() and the proxy use this; rank-based evaluation
+        keeps calling raw retrieve(), so retrieval metrics stay comparable."""
+        hits = self.retrieve(query, history)
+        if self.config.neighbor_chunks > 0:
+            return self.store.expand_with_neighbors(
+                hits, self.config.neighbor_chunks)
+        return hits
+
     # ------------------------------------------------------------------
     # Server connection
     # ------------------------------------------------------------------
@@ -2258,7 +2304,7 @@ class LateChunkingRAGPipeline:
             )
 
         # Steps 1+2: embed -> hybrid retrieve -> optional cross-encoder rerank.
-        hits = self.retrieve(question)
+        hits = self.retrieve_for_context(question)
         if not hits:
             return "[RAG] Vector store is empty - ingest documents first."
 

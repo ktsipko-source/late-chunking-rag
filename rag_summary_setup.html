@@ -475,6 +475,7 @@
             <tr><td>min_chunk_tokens</td><td>merge tiny title chunks into the next one</td></tr>
             <tr><td>retrieval_log</td><td>log questions + sources to a local file</td></tr>
             <tr><td>agentic_retry</td><td>extra search pass when retrieval is weak</td></tr>
+            <tr><td>neighbor_chunks</td><td>retrieved chunks bring their neighbors along</td></tr>
             <tr><td>llm_timeout_s</td><td>watchdog: max silence between tokens</td></tr>
             <tr><td>system_prompt = null</td><td>use built-in default</td></tr>
           </tbody>
@@ -514,6 +515,7 @@
     <div class="callout-body">
       <strong>Agentic retry — self-correcting retrieval (<code>"agentic_retry": true</code>)</strong>
       <p>The cross-encoder reranker scores every candidate; its raw logit has a natural meaning — below <code>retry_min_score</code> (default 0.0) the model says "this chunk does not answer the question". When even the <em>best</em> chunk scores that low, ONE extra LLM call writes alternative search terms (synonyms, the likely official term — the prompt shows what the failed search returned, so the model picks different words), retrieval runs again, and the better-scoring result set wins. A retry can never make results worse, and strong questions never pay the cost.</p>
+      <p><strong>Neighbor expansion</strong> (<code>neighbor_chunks</code>, default 1): every retrieved chunk brings its immediate same-document neighbors into the LLM context — a Syntax line split from its description by sentence chunking travels with it again. Ranking is untouched. Measured: the one persistently failing golden question (the model invented a command whose real name sat one chunk away) went FAIL &#8594; PASS; MRR 0.803 &#8594; 0.836; cost ~+3 s per answer.</p>
     </div>
   </div>
 

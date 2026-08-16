@@ -388,7 +388,7 @@ def _inject_rag(body: dict) -> dict:
     # RRF fuse -> optional cross-encoder rerank -> top_k). Held under the lock
     # because the embedder and the reranker must not overlap across threads.
     with _embed_lock:
-        hits = rag.retrieve(query, history=history)
+        hits = rag.retrieve_for_context(query, history=history)
     if not hits:
         return body
 
