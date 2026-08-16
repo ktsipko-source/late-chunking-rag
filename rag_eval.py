@@ -61,6 +61,61 @@ from late_chunking_rag import LateChunkingRAGPipeline, RagConfig   # noqa: E402
 
 EVAL_SET_PATH = PROJ / "eval_set.json"
 RESULTS_DIR = PROJ / "eval_results"
+RETRIEVAL_LOG = PROJ / "retrieval_log.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Observability report (reads retrieval_log.jsonl — no models, no server)
+# ---------------------------------------------------------------------------
+
+def log_report() -> int:
+    """Summarise retrieval_log.jsonl: volume, weak questions, popular sources,
+    slow queries. Weak questions are eval_set.json candidates."""
+    if not RETRIEVAL_LOG.exists():
+        print("[report] retrieval_log.jsonl not found — ask some questions "
+              "first (the proxy and REPL write it automatically).")
+        return 1
+    recs = []
+    for line in RETRIEVAL_LOG.read_text(encoding="utf-8").splitlines():
+        try:
+            recs.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if not recs:
+        print("[report] the log is empty.")
+        return 1
+
+    n = len(recs)
+    retried = [r for r in recs if r.get("retried")]
+    scored = [r for r in recs if r.get("top_score") is not None]
+    print(f"================ RETRIEVAL LOG REPORT ================")
+    print(f"  questions logged   : {n}")
+    print(f"  agentic retries    : {len(retried)}  "
+          f"({len(retried) / n:.0%} of questions)")
+    print(f"  avg retrieval time : "
+          f"{sum(r.get('retrieval_s', 0) for r in recs) / n:.2f}s")
+
+    if scored:
+        weakest = sorted(scored, key=lambda r: r["top_score"])[:5]
+        print("\n  WEAKEST questions (eval_set.json candidates):")
+        for r in weakest:
+            print(f"    score {r['top_score']:>6}  {r['question'][:70]}")
+
+    counts: dict[str, int] = {}
+    for r in recs:
+        for res in r.get("results", [])[:5]:
+            src = res.get("source") or "?"
+            counts[src] = counts.get(src, 0) + 1
+    top_src = sorted(counts.items(), key=lambda kv: -kv[1])[:10]
+    print("\n  MOST-RETRIEVED sources (top-5 positions):")
+    for src, c in top_src:
+        print(f"    {c:>4}×  {src}")
+
+    slow = sorted(recs, key=lambda r: -r.get("retrieval_s", 0))[:3]
+    print("\n  SLOWEST retrievals:")
+    for r in slow:
+        print(f"    {r.get('retrieval_s', 0):>5}s  {r['question'][:70]}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +170,13 @@ def main() -> int:
                     help="exit 1 if retrieval hit rate falls below this")
     ap.add_argument("--min-answer-rate", type=float, default=None,
                     help="exit 1 if answer pass rate falls below this")
+    ap.add_argument("--log-report", action="store_true",
+                    help="summarise retrieval_log.jsonl and exit "
+                         "(no models loaded)")
     args = ap.parse_args()
+
+    if args.log_report:
+        return log_report()
 
     set_path = Path(args.eval_set)
     if not set_path.exists():

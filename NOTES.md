@@ -378,6 +378,8 @@ Everything is configured in one file, `RAG_project\rag.json`:
 | `doc_glob` | extra glob pattern, e.g. `C:/notes/**/*.md` |
 | `top_k` | chunks retrieved per query |
 | `min_chunk_tokens` | chunks shorter than this merge into the next chunk — stops title-only chunks from outranking real content; `0` = off; changing it re-embeds once |
+| `retrieval_log` | write one JSON line per question to `retrieval_log.jsonl` (local, git-ignored) — see §19 |
+| `agentic_retry` / `retry_min_score` | one extra retrieval pass with LLM-written search terms when the reranker's best score is below the threshold — see §19 |
 | `hybrid` | `true` → fuse dense cosine with a BM25 lexical ranking (see §5d); `false` → dense-only |
 | `generation.*` | `null` → use the server's own defaults from `/props` |
 | `llm_timeout_s` | progress watchdog: max silence between streamed tokens before the server counts as hung — total answer time is unlimited; `null` = wait forever |
@@ -1523,4 +1525,42 @@ Tips for a good golden set:
 The saved JSON records the full config (top_k, min_chunk_tokens, hybrid,
 rerank, model) with every run, so a comparison is always honest about what
 changed.
+
+---
+
+## 19. Observability + agentic retry
+
+**Retrieval log (`"retrieval_log": true`).** Every question — proxy and REPL —
+appends one JSON line to `retrieval_log.jsonl`: the question, the expanded
+queries, the retrieved sources with reranker scores, timing, and whether the
+agentic retry fired. The file is git-ignored (it records your real
+questions). Logging failures are swallowed — observability never breaks
+retrieval.
+
+Read it with:
+
+```
+python rag_eval.py --log-report
+```
+
+The report shows: question volume, retry rate, the WEAKEST questions by
+reranker score (these belong in `eval_set.json`), the most-retrieved sources,
+and the slowest retrievals. This is the data that says what to tune next.
+
+**Agentic retry (`"agentic_retry": true`).** The cross-encoder reranker
+scores every candidate; its raw logit has a natural meaning: below ~0.0 the
+model says "this chunk does not answer the question". When even the BEST
+chunk scores below `retry_min_score`, the pipeline makes ONE extra pass:
+
+1. An LLM call writes 3 alternative search queries — the prompt shows what
+   the failed search returned, so the model picks different words (synonyms,
+   the likely official term).
+2. Retrieval runs again; old and new candidates merge; the reranker scores
+   the merged pool.
+3. The better-scoring result set wins — a retry can never make things worse.
+
+Strong questions never enter the branch, so they pay zero cost. The retry
+costs one short LLM call plus one retrieval pass, only on weak questions.
+Both features measure cleanly: `rag_eval.py --compare` before/after, and the
+`retried` flag in the log shows how often real questions need it.
 

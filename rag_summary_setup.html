@@ -471,6 +471,8 @@
             <tr><td>docs_dir / doc_glob</td><td>what gets ingested</td></tr>
             <tr><td>hybrid = true</td><td>dense + BM25 lexical retrieval (exact-term matching)</td></tr>
             <tr><td>min_chunk_tokens</td><td>merge tiny (title-only) chunks into the next one; 0 = off</td></tr>
+            <tr><td>retrieval_log</td><td>log every question + retrieved sources to retrieval_log.jsonl (local)</td></tr>
+            <tr><td>agentic_retry</td><td>one extra search pass with new terms when retrieval scores weak</td></tr>
             <tr><td>llm_timeout_s</td><td>watchdog: max silence between streamed tokens; total time unlimited</td></tr>
             <tr><td>system_prompt = null</td><td>use built-in default</td></tr>
           </tbody>

@@ -45,8 +45,10 @@ import json
 import logging
 import re
 import sys
+import time
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -234,6 +236,22 @@ class RagConfig:
     # with no extra model. False = dense-only (the original behaviour).
     hybrid: bool = True
 
+    # --- retrieval observability ---
+    # Append one JSON line per question to retrieval_log.jsonl (git-ignored,
+    # local only): the question, the expanded queries, the retrieved sources
+    # with reranker scores, and timing. This is the tuning data: weak scores
+    # point at gaps, and hard real questions belong in eval_set.json.
+    # Read it with: python rag_eval.py --log-report
+    retrieval_log: bool = True
+
+    # --- agentic retry (one extra retrieval pass on weak results) ---
+    # When the reranker's best score falls below retry_min_score (raw
+    # cross-encoder logit; 0.0 = the model's own relevant/irrelevant line),
+    # ONE LLM call writes alternative search terms, retrieval runs again, and
+    # the better-scoring result set wins. Strong questions never pay the cost.
+    agentic_retry: bool = True
+    retry_min_score: float = 0.0
+
     # --- multi-query + conversation-aware retrieval ---
     # When on (and an LLM is connected), ONE small LLM call rewrites the user's
     # question into a standalone search query (resolving "it"/"that" from the
@@ -320,6 +338,9 @@ class RagConfig:
             hybrid=bool(data.get("hybrid", True)),
             multi_query=bool(data.get("multi_query", True)),
             multi_query_variants=int(data.get("multi_query_variants", 2)),
+            retrieval_log=bool(data.get("retrieval_log", True)),
+            agentic_retry=bool(data.get("agentic_retry", True)),
+            retry_min_score=float(data.get("retry_min_score", 0.0)),
             rerank=bool(data.get("rerank", True)),
             rerank_model=data.get("rerank_model", cls.rerank_model),
             rerank_model_path=data.get("rerank_model_path"),
@@ -1758,40 +1779,146 @@ class LateChunkingRAGPipeline:
         """
         if not self.store._chunks:
             return []
+        t0 = time.monotonic()
         queries = self._expand_queries(query, history)
         pool = (max(self.config.rerank_candidates, self.top_k)
                 if self.reranker else self.top_k)
 
+        candidates = self._search_fused(queries, pool)
+
+        retried = False
+        top_score: Optional[float] = None
+        if self.reranker is None:
+            final = candidates[: self.top_k]
+        else:
+            final = self.reranker.rerank(queries[0], candidates, keep=self.top_k)
+            top_score = final[0].score if final else None
+
+            # AGENTIC RETRY: the cross-encoder judged even the best chunk as
+            # not answer-bearing — one extra pass with LLM-written alternative
+            # search terms, then keep whichever result set scores better.
+            # Strong questions never enter this branch, so they pay nothing.
+            if (self.config.agentic_retry and self.llm_client
+                    and (top_score is None
+                         or top_score < self.config.retry_min_score)):
+                retried = True
+                alt = self._retry_queries(queries[0], final)
+                if alt:
+                    merged = {id(c): c for c in
+                              candidates + self._search_fused(alt, pool)}
+                    final2 = self.reranker.rerank(
+                        queries[0], list(merged.values()), keep=self.top_k)
+                    top2 = final2[0].score if final2 else None
+                    if top2 is not None and (top_score is None
+                                             or top2 > top_score):
+                        print(f"[RAG] weak retrieval (top score "
+                              f"{top_score if top_score is not None else '—'}) "
+                              f"→ retry improved it to {top2:.2f}")
+                        final, top_score = final2, top2
+
+        self._log_retrieval(query, queries, final,
+                            time.monotonic() - t0, retried, top_score)
+        return final
+
+    def _search_fused(self, queries: list[str], pool: int) -> list["TextChunk"]:
+        """Hybrid search for every query variant, RRF-fused into one candidate
+        list (the first-stage retrieval core, shared by the normal pass and the
+        agentic retry)."""
         if len(queries) == 1:
             q_vec = self.embedder.embed_query(queries[0])
-            candidates = self.store.search(
+            return self.store.search(
                 q_vec, top_k=pool,
                 query_text=queries[0] if self.config.hybrid else None,
             )
-        else:
-            # RRF across the per-variant rankings (same K as the store's own
-            # dense+lexical fusion). id() keys are safe: search() returns the
-            # store's own chunk objects.
-            fused: dict[int, float] = {}
-            chunk_by_id: dict[int, TextChunk] = {}
-            for q in queries:
-                q_vec = self.embedder.embed_query(q)
-                ranked = self.store.search(
-                    q_vec, top_k=pool,
-                    query_text=q if self.config.hybrid else None,
-                )
-                for rank, ch in enumerate(ranked):
-                    cid = id(ch)
-                    fused[cid] = fused.get(cid, 0.0) + 1.0 / (60 + rank + 1)
-                    chunk_by_id[cid] = ch
-            candidates = sorted(
-                chunk_by_id.values(),
-                key=lambda ch: fused[id(ch)], reverse=True,
-            )[:pool]
+        # RRF across the per-variant rankings (same K as the store's own
+        # dense+lexical fusion). id() keys are safe: search() returns the
+        # store's own chunk objects.
+        fused: dict[int, float] = {}
+        chunk_by_id: dict[int, TextChunk] = {}
+        for q in queries:
+            q_vec = self.embedder.embed_query(q)
+            ranked = self.store.search(
+                q_vec, top_k=pool,
+                query_text=q if self.config.hybrid else None,
+            )
+            for rank, ch in enumerate(ranked):
+                cid = id(ch)
+                fused[cid] = fused.get(cid, 0.0) + 1.0 / (60 + rank + 1)
+                chunk_by_id[cid] = ch
+        return sorted(
+            chunk_by_id.values(),
+            key=lambda ch: fused[id(ch)], reverse=True,
+        )[:pool]
 
-        if self.reranker is None:
-            return candidates[: self.top_k]
-        return self.reranker.rerank(queries[0], candidates, keep=self.top_k)
+    _RETRY_SYSTEM = (
+        "You write alternative search queries for retrieving technical "
+        "documentation. Output ONLY the queries, one per line, no numbering, "
+        "no quotes, no explanations."
+    )
+
+    def _retry_queries(self, question: str,
+                       weak_hits: list["TextChunk"]) -> list[str]:
+        """ONE LLM call → alternative search queries for a question whose
+        first retrieval scored weak. The prompt shows what the failed search
+        returned, so the model picks DIFFERENT words (synonyms, likely
+        domain terms) instead of repeating the same ones."""
+        found = "; ".join(
+            (h.text[:60].replace("\n", " ") for h in weak_hits[:3])) or "nothing"
+        prompt = (
+            f"A documentation search for this question found only weakly "
+            f"related passages.\n"
+            f"Question: {question}\n"
+            f"Weak passages found: {found}\n\n"
+            f"Write 3 alternative search queries that use DIFFERENT words: "
+            f"synonyms, the likely official/technical term, and a related "
+            f"command or setting name. One per line."
+        )
+        raw = self.llm_client.generate(
+            prompt, max_tokens=120, temperature=0.5,
+            system_prompt=self._RETRY_SYSTEM,
+            enable_thinking=(False if (self.config.no_think
+                             and self._model_understands_no_think()) else None),
+        )
+        if not raw or raw.startswith("[LLM Error]"):
+            return []
+        out: list[str] = []
+        for line in raw.splitlines():
+            line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip('"')
+            if line:
+                out.append(line)
+        return out[:3]
+
+    def _log_retrieval(self, question: str, queries: list[str],
+                       hits: list["TextChunk"], elapsed: float,
+                       retried: bool, top_score: Optional[float]) -> None:
+        """Append one JSON line to retrieval_log.jsonl (git-ignored). This is
+        the observability record: which sources each real question retrieved,
+        how strongly, how fast. Logging must never break retrieval, so every
+        failure here is swallowed."""
+        if not self.config.retrieval_log:
+            return
+        try:
+            rec = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "question": question[:300],
+                "queries": queries[:6],
+                "retried": retried,
+                "top_score": (round(top_score, 2)
+                              if top_score is not None else None),
+                "retrieval_s": round(elapsed, 2),
+                "results": [
+                    {"rank": i + 1, "source": h.source_doc,
+                     "score": (round(h.score, 2)
+                               if getattr(h, "score", None) is not None
+                               else None)}
+                    for i, h in enumerate(hits)
+                ],
+            }
+            with open(PROJECT_DIR / "retrieval_log.jsonl", "a",
+                      encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Server connection

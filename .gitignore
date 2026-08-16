@@ -12,6 +12,9 @@ vector_cache_*.npz
 eval_set.json
 eval_results/
 
+# Retrieval observability log — records your real questions. Local only.
+retrieval_log.jsonl
+
 # Your private source originals (PDFs etc.) — same reasoning as docs/.
 # The folder itself ships with the repo; only its explanation file is tracked.
 source_docs/*
