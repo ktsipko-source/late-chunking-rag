@@ -18,6 +18,10 @@
   "max_embed_tokens": 8192,
 
   "chunk_granularity": "sentence",
+
+  "min_chunk_tokens": 16,
+  "_min_chunk_tokens_help": "Chunks shorter than this many tokens merge into the FOLLOWING chunk before embedding. Stops title-only chunks ('# Guide — part 46/57') from outranking real content: a heading merged with its first paragraph is a better retrieval unit. 0 = off. Changing this re-embeds the corpus once (the cache records its chunking parameters).",
+
   "top_k": 15,
   "_top_k_help": "Chunks sent to the LLM per query. With rerank on, this is the number KEPT after the cross-encoder re-scores the larger rerank_candidates pool — so 15 reranked chunks beat 30 raw ones. With rerank off, it's the raw retrieval count. Small/tabular docs rank numeric rows low against plain-English questions, so don't set it too low; the pipeline auto-trims to fit the context window, so a generous value is safe.",
 
@@ -54,6 +58,9 @@
     "top_p": null,
     "top_k": null
   },
+
+  "llm_timeout_s": 120,
+  "_llm_timeout_s_help": "Progress watchdog, in seconds. Answers are STREAMED, so this is the maximum silence between tokens — NOT a limit on the total answer time. A slow server that keeps producing tokens never trips it; a hung server (GPU fault, frozen VM) gives a clear error after this many silent seconds. null = wait forever (not recommended: a hung server then hangs the client with no error).",
 
   "no_think": true,
   "_no_think_help": "true = skip the model's chain-of-thought for fast, direct RAG answers (recommended). Sent as chat_template_kwargs.enable_thinking=false, so it never touches the system prompt and cannot affect RAG grounding/citations. This is the only method that actually disables thinking on the Qwen3.6 server; the legacy '/no_think' token does NOT. Only sent for Qwen3/Qwopus; reasoning models (DeepSeek-R1, QwQ) and all others are left alone. Requires the server started with --jinja (yours is). Set false to let thinking models reason out loud.",

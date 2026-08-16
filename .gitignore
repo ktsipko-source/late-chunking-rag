@@ -34,6 +34,8 @@ models/
 
 # Linux: virtualenv and the downloaded llama.cpp server
 llama-cpp/
+# Linux: llama.cpp source tree from install_llama_server.sh --build-cuda
+llama.cpp/
 
 # OS / editor cruft
 .DS_Store

@@ -347,6 +347,7 @@ Everything is configured in one file, `RAG_project\rag.json`:
   "embed_model":       "BAAI/bge-m3",
   "max_embed_tokens":  8192,
   "chunk_granularity": "sentence",
+  "min_chunk_tokens":  16,
   "top_k":             4,
   "hybrid":            true,
   "docs_dir":          "docs",
@@ -358,6 +359,7 @@ Everything is configured in one file, `RAG_project\rag.json`:
     "top_p":       null,
     "top_k":       null
   },
+  "llm_timeout_s": 120,
   "system_prompt": null
 }
 ```
@@ -373,8 +375,10 @@ Everything is configured in one file, `RAG_project\rag.json`:
 | `doc_paths` | extra individual files to ingest |
 | `doc_glob` | extra glob pattern, e.g. `C:/notes/**/*.md` |
 | `top_k` | chunks retrieved per query |
+| `min_chunk_tokens` | chunks shorter than this merge into the next chunk — stops title-only chunks from outranking real content; `0` = off; changing it re-embeds once |
 | `hybrid` | `true` → fuse dense cosine with a BM25 lexical ranking (see §5d); `false` → dense-only |
 | `generation.*` | `null` → use the server's own defaults from `/props` |
+| `llm_timeout_s` | progress watchdog: max silence between streamed tokens before the server counts as hung — total answer time is unlimited; `null` = wait forever |
 | `system_prompt` | `null` → use the built-in `RAG_SYSTEM_PROMPT` |
 
 CLI flags override the file for a single run: `--config`, `--host`, `--port`,
@@ -813,6 +817,12 @@ You can override it by setting `"system_prompt"` in `rag.json`
 - **Requires `--jinja`:** the server log line `init: chat template, thinking =
   1` confirms jinja + a thinking template are active, which is what makes the
   `enable_thinking` flag take effect.
+- **Proxy fix (2026-08):** the proxy used to match the Qwen check against the
+  request's own `model` field. Clients set that field to their own names
+  (Copilot sends its gateway ids, never the GGUF's), so the flag never fired
+  through the proxy. The check now uses the model REALLY loaded on the
+  connected server. Verified: a raw request through :8090 with `"model":
+  "any"` gets a direct answer with zero thinking tokens.
 
 ---
 
@@ -1450,11 +1460,18 @@ Defaults: 32768 context, q4_0 KV cache, flash attention, `--jinja`, port 8080.
 The extra args pass straight to llama-server (for example `--n-gpu-layers 40`).
 
 **GPU note.** llama.cpp publishes no CUDA binary for Ubuntu — the prebuilt is
-CPU-only. A 27B model generates ~3.5 tok/s on CPU; answers can exceed the
-pipeline's 120 s read timeout. For GPU speed, build from source once
-(~10 minutes; the installer prints the exact commands). Replace the whole
-`llama-cpp/` folder with `build/bin/*` — copying only the binary keeps the old
-CPU `libggml*.so` next to it and the server silently stays on CPU.
+CPU-only. A 27B model generates ~3.5 tok/s on CPU. Slow generation still
+completes — the client watches token progress, not total time (see
+`llm_timeout_s` in §4). For GPU speed, build from source once:
+
+```
+./install_llama_server.sh --build-cuda      # one command, ~10 minutes
+```
+
+The flag installs the toolchain, builds `llama-server` with CUDA, and replaces
+the whole `llama-cpp/` folder. The whole folder matters: the binary must sit
+next to ITS OWN shared libraries — copying only the binary keeps the old CPU
+`libggml*.so` next to it and the server silently stays on CPU.
 
 **WSL2 notes.** CUDA passthrough works out of the box (`nvidia-smi` inside
 WSL). Model files can load from `/mnt/c/...` (slower first load, then fine).

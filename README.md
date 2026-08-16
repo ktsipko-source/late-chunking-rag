@@ -57,9 +57,9 @@ Steps 1–2 repeat when you add, edit, or delete a document. Only changed files
 are processed. On Linux the install script creates a `.venv` that every
 wrapper picks up automatically.
 
-Linux GPU note: llama.cpp publishes no CUDA binary for Ubuntu. The installer
-downloads the CPU build and prints the short CUDA build-from-source steps.
-Use them — a large model is slow on CPU.
+Linux GPU note: llama.cpp publishes no CUDA binary for Ubuntu, and a large
+model is slow on CPU. Build a GPU server with one command (~10 minutes):
+`./install_llama_server.sh --build-cuda`.
 
 ### Copilot chat setup (one time)
 

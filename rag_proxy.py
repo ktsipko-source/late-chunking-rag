@@ -343,8 +343,16 @@ def _inject_rag(body: dict) -> dict:
     # utility/passthrough ones below) so a short-budget call like chat-title
     # generation can't spend its whole budget thinking and return empty.
     # Never touches the prompt text.
-    if config.no_think and _qwen_thinking_model(body.get("model", "")):
-        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+    # The check uses the model REALLY loaded on the server: clients set their
+    # own `model` field (Copilot sends its gateway names, never the GGUF's),
+    # so matching on the request body would never fire.
+    if config.no_think:
+        if rag.llm_client is None:
+            rag.connect()
+        real_id = (rag.llm_client.cfg.model_id if rag.llm_client
+                   else body.get("model", ""))
+        if _qwen_thinking_model(real_id):
+            body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
 
     idx, raw_query = _last_user_text(messages)
     if idx < 0 or not raw_query.strip():
@@ -477,8 +485,12 @@ class Handler(BaseHTTPRequestHandler):
         url = UPSTREAM + self.path
         headers = {"Content-Type": "application/json"}
         try:
+            # Progress watchdog, same idea as the pipeline client: on a
+            # streamed request the read timeout is the maximum silence
+            # BETWEEN chunks, so a slow-but-alive model is never cut off.
             up = requests.post(url, data=raw, headers=headers,
-                               stream=stream, timeout=600)
+                               stream=stream,
+                               timeout=(10, config.llm_timeout_s))
         except requests.RequestException as e:
             self.send_error(502, f"upstream unreachable: {e}")
             return

@@ -448,11 +448,13 @@
   },
   "embed_model":       "BAAI/bge-m3",
   "chunk_granularity": "sentence",
+  "min_chunk_tokens":  16,
   "top_k":             4,
   "hybrid":            true,
   "docs_dir":          "docs",
   "doc_glob":          null,
   "generation":        { "max_tokens": 512 },
+  "llm_timeout_s":     120,
   "system_prompt":     null
 }</pre>
     </div>
@@ -467,6 +469,8 @@
             <tr><td>embed_model_path / embed_local_only</td><td>load from disk / cache, no HF fetch</td></tr>
             <tr><td>docs_dir / doc_glob</td><td>what gets ingested</td></tr>
             <tr><td>hybrid = true</td><td>dense + BM25 lexical retrieval (exact-term matching)</td></tr>
+            <tr><td>min_chunk_tokens</td><td>merge tiny (title-only) chunks into the next one; 0 = off</td></tr>
+            <tr><td>llm_timeout_s</td><td>watchdog: max silence between streamed tokens; total time unlimited</td></tr>
             <tr><td>system_prompt = null</td><td>use built-in default</td></tr>
           </tbody>
         </table>

@@ -221,6 +221,13 @@ class RagConfig:
 
     # --- retrieval / chunking ---
     chunk_granularity: str = "sentence"   # "sentence" | "paragraph"
+    # Merge chunks shorter than this many tokens into the FOLLOWING chunk
+    # before pooling. This removes the "title-only chunk" failure mode: a bare
+    # heading like "# CLI_guide — part 46/57" ranks high on cosine similarity
+    # while carrying no answer. A heading merged with its first paragraph is
+    # a better retrieval unit. 0 = off. The cache records the chunking
+    # parameters, so changing this re-embeds the corpus once.
+    min_chunk_tokens: int = 16
     top_k: int = TOP_K_RETRIEVAL
     # Hybrid retrieval: fuse dense cosine with a BM25 lexical ranking (RRF).
     # True is recommended — it adds exact-term matching (codes, identifiers)
@@ -260,6 +267,13 @@ class RagConfig:
     gen_temperature: Optional[float] = None
     gen_top_p: Optional[float] = None
     gen_top_k: Optional[int] = None
+
+    # Progress watchdog for LLM generation calls: maximum seconds WITHOUT
+    # receiving any data from the server. Answers are streamed, so a slow
+    # server that keeps producing tokens never trips this — only a hung one
+    # does. There is NO limit on the total answer time. None = wait forever
+    # (not recommended: a hung server then hangs the client with no error).
+    llm_timeout_s: Optional[int] = 120
 
     # --- prompting (None -> built-in RAG_SYSTEM_PROMPT) ---
     system_prompt: Optional[str] = None
@@ -301,6 +315,7 @@ class RagConfig:
             embed_device=data.get("embed_device"),
             max_embed_tokens=int(data.get("max_embed_tokens", cls.max_embed_tokens)),
             chunk_granularity=data.get("chunk_granularity", cls.chunk_granularity),
+            min_chunk_tokens=int(data.get("min_chunk_tokens", cls.min_chunk_tokens)),
             top_k=int(data.get("top_k", cls.top_k)),
             hybrid=bool(data.get("hybrid", True)),
             multi_query=bool(data.get("multi_query", True)),
@@ -318,6 +333,8 @@ class RagConfig:
             gen_temperature=gen.get("temperature"),
             gen_top_p=gen.get("top_p"),
             gen_top_k=gen.get("top_k"),
+            llm_timeout_s=(None if data.get("llm_timeout_s", cls.llm_timeout_s) is None
+                           else int(data.get("llm_timeout_s", cls.llm_timeout_s))),
             system_prompt=data.get("system_prompt"),
             no_think=bool(data.get("no_think", True)),
         )
@@ -558,8 +575,11 @@ class LateChunkingEmbedder:
         max_tokens: int = MAX_EMBED_TOKENS,
         device: Optional[str] = None,
         local_only: bool = False,
+        min_chunk_tokens: int = 0,
     ) -> None:
         self.max_tokens = max_tokens
+        # Spans shorter than this merge into the following span (0 = off).
+        self.min_chunk_tokens = min_chunk_tokens
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         suffix = "  (offline / local only)" if local_only else ""
         print(f"[Embedder] Loading '{model_id}' on {self.device} …{suffix}")
@@ -692,7 +712,51 @@ class LateChunkingEmbedder:
                 f"(split_docs.py) so all content is embedded.",
                 stacklevel=2,
             )
+        if self.min_chunk_tokens > 1:
+            kept_chunks, token_spans = self._merge_tiny_spans(
+                kept_chunks, token_spans, self.min_chunk_tokens)
         return kept_chunks, token_spans
+
+    @staticmethod
+    def _merge_tiny_spans(
+        chunks: list[str],
+        spans: list[tuple[int, int]],
+        min_tokens: int,
+    ) -> tuple[list[str], list[tuple[int, int]]]:
+        """
+        Merge every span shorter than *min_tokens* into the FOLLOWING span —
+        a bare heading belongs with its first paragraph, not on its own. The
+        merged span keeps growing until it reaches min_tokens. A tiny span at
+        the very end merges backward into the previous chunk instead.
+
+        WHY: a title-only chunk ("# CLI_guide — part 46/57") carries no
+        answer, yet its few tokens match query words and rank high on cosine
+        similarity. Merged units retrieve better and pool over a real span.
+        Spans stay contiguous slices of the same token sequence, so the
+        pooling alignment invariant is preserved.
+        """
+        out_c: list[str] = []
+        out_s: list[tuple[int, int]] = []
+        pend_c: Optional[str] = None
+        pend_start: int = 0
+        for c, (s, e) in zip(chunks, spans):
+            if pend_c is not None:
+                c = pend_c + "\n" + c
+                s = pend_start
+                pend_c = None
+            if e - s < min_tokens:
+                pend_c, pend_start = c, s
+            else:
+                out_c.append(c)
+                out_s.append((s, e))
+        if pend_c is not None:
+            if out_c:
+                out_c[-1] = out_c[-1] + "\n" + pend_c
+                out_s[-1] = (out_s[-1][0], spans[-1][1])
+            else:   # the whole document is one tiny chunk — keep it
+                out_c.append(pend_c)
+                out_s.append((pend_start, spans[-1][1]))
+        return out_c, out_s
 
     # ------------------------------------------------------------------
     # 4b. Core forward pass  -  single inference over the full document
@@ -995,6 +1059,10 @@ class InMemoryVectorStore:
 
     def __init__(self) -> None:
         self._chunks: list[TextChunk] = []
+        # Chunking parameters the vectors were built with (set by the pipeline).
+        # Saved into the cache; a mismatch on load forces a clean re-embed, so
+        # a rag.json chunking change can never mix incompatible chunk sets.
+        self.chunk_params: Optional[dict] = None
         # Lazy BM25 index, rebuilt when _version changes (see _touch / _ensure_lexical)
         self._version: int = 0
         self._lex_version: int = -1
@@ -1135,6 +1203,7 @@ class InMemoryVectorStore:
                    if self._chunks else np.zeros((0, 0), dtype=np.float32))
         meta = {
             "pooling_version": POOLING_VERSION,
+            "chunk_params": self.chunk_params,
             "chunks": [{f: getattr(c, f) for f in _CHUNK_META_FIELDS}
                        for c in self._chunks],
         }
@@ -1179,6 +1248,13 @@ class InMemoryVectorStore:
             print(f"[VectorStore] Cache {path.name} was built with an older "
                   f"pooling scheme (v{meta.get('pooling_version', 1)} < "
                   f"v{POOLING_VERSION}) — re-embedding for correct alignment.")
+            self._chunks = []
+            return False
+        if (self.chunk_params is not None
+                and meta.get("chunk_params") != self.chunk_params):
+            print(f"[VectorStore] Cache {path.name} was built with different "
+                  f"chunking parameters ({meta.get('chunk_params')}, now "
+                  f"{self.chunk_params}) — re-embedding once.")
             self._chunks = []
             return False
         self._chunks = []
@@ -1430,8 +1506,12 @@ class LlamaServerClient:
     Works with any model — the model id is whatever the live server reports.
     """
 
-    def __init__(self, cfg: LlamaServerConfig) -> None:
+    def __init__(self, cfg: LlamaServerConfig,
+                 timeout_s: Optional[int] = 120) -> None:
         self.cfg = cfg
+        # Progress watchdog (rag.json: llm_timeout_s): seconds without ANY
+        # streamed data before the server counts as hung. None = wait forever.
+        self.timeout_s = timeout_s
         print(f"[LLM] Using model: {cfg.display_name} @ {cfg.chat_url}")
 
     def generate(
@@ -1468,36 +1548,60 @@ class LlamaServerClient:
         if enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
 
+        # PROGRESS WATCHDOG instead of a total-time limit: the answer is
+        # STREAMED, so the read timeout applies to the gap BETWEEN chunks.
+        # A slow server that keeps producing tokens is healthy and is never
+        # cut off, however long the answer takes; only a server that sends
+        # NOTHING for llm_timeout_s seconds is declared hung.
+        payload["stream"] = True
         try:
             r = requests.post(
                 self.cfg.chat_url,
                 json=payload,
-                timeout=120,
+                stream=True,
+                timeout=(10, self.timeout_s),
                 headers={"Content-Type": "application/json"},
             )
             r.raise_for_status()
-            choice  = r.json()["choices"][0]
-            message = choice.get("message", {}) or {}
-            content = (message.get("content") or "").strip()
+            content_parts: list[str] = []
+            reasoning_seen = False
+            finish_reason = None
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data: "):
+                    continue
+                data = line[len("data: "):]
+                if data.strip() == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choice = (obj.get("choices") or [{}])[0]
+                delta = choice.get("delta", {}) or {}
+                if delta.get("reasoning_content"):
+                    reasoning_seen = True
+                piece = delta.get("content")
+                if piece:
+                    content_parts.append(piece)
+                finish_reason = choice.get("finish_reason") or finish_reason
+            content = "".join(content_parts).strip()
             # Empty answer with a reasoning trace = thinking ate the whole token
             # budget (this server defaults enable_thinking ON at the model level).
             # Surface a self-explaining error instead of returning "" silently.
-            if not content:
-                reasoning = (message.get("reasoning_content") or "").strip()
-                if reasoning or choice.get("finish_reason") == "length":
-                    return (
-                        "[LLM Error] The model returned no answer — its entire "
-                        f"{payload['max_tokens']}-token budget was spent on a "
-                        "chain-of-thought trace. Fix: keep no_think=true in "
-                        "rag.json AND run llama-server with --jinja (so "
-                        "enable_thinking=false is honoured), or raise "
-                        "generation.max_tokens. See NOTES.md §8."
-                    )
+            if not content and (reasoning_seen or finish_reason == "length"):
+                return (
+                    "[LLM Error] The model returned no answer — its entire "
+                    f"{payload['max_tokens']}-token budget was spent on a "
+                    "chain-of-thought trace. Fix: keep no_think=true in "
+                    "rag.json AND run llama-server with --jinja (so "
+                    "enable_thinking=false is honoured), or raise "
+                    "generation.max_tokens. See NOTES.md §8."
+                )
             return content
         except requests.HTTPError as e:
             return f"[LLM Error] HTTP {e.response.status_code}: {e.response.text}"
         except requests.RequestException as e:
-            return f"[LLM Error] Connection failed: {e}"
+            return f"[LLM Error] Connection failed or server stalled: {e}"
 
 
 # ===========================================================================
@@ -1524,10 +1628,16 @@ class LateChunkingRAGPipeline:
             max_tokens=self.config.max_embed_tokens,
             local_only=self.config.embed_offline(),
             device=_norm_device(self.config.embed_device),
+            min_chunk_tokens=self.config.min_chunk_tokens,
         )
 
         # --- Vector store ---
         self.store = InMemoryVectorStore()
+        # Stamp the chunking parameters so the cache re-embeds on a mismatch.
+        self.store.chunk_params = {
+            "granularity": self.granularity,
+            "min_chunk_tokens": self.config.min_chunk_tokens,
+        }
 
         # --- Reranker (optional second stage, lazily loaded) ---
         # Built on first use, NOT here: ingestion/learning never issues a query,
@@ -1695,7 +1805,7 @@ class LateChunkingRAGPipeline:
         cfg = discover_server(self.config)
         if cfg is None:
             return False
-        self.llm_client = LlamaServerClient(cfg)
+        self.llm_client = LlamaServerClient(cfg, timeout_s=self.config.llm_timeout_s)
         return True
 
     def _model_understands_no_think(self) -> bool:
@@ -1733,7 +1843,7 @@ class LateChunkingRAGPipeline:
         # Model changed on this port — do a full re-probe to refresh everything.
         fresh = _probe_server(cur.host, cur.port)
         if fresh:
-            self.llm_client = LlamaServerClient(fresh)
+            self.llm_client = LlamaServerClient(fresh, timeout_s=self.config.llm_timeout_s)
             return fresh.model_id
         return None
 

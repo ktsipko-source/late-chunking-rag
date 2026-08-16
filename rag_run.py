@@ -333,7 +333,7 @@ while True:
             r = _req.post(
                 rag.llm_client.cfg.chat_url,
                 json=payload,
-                timeout=120,
+                timeout=config.llm_timeout_s,
                 headers={"Content-Type": "application/json"},
             )
             r.raise_for_status()

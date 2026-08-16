@@ -1,0 +1,57 @@
+name: CI
+
+# Light pipeline check on every push/PR: install deps (CPU torch), import the
+# core library, load the config, and run a real split_docs.py sync on a tiny
+# document. No model downloads, no GPU — it verifies the code paths a fresh
+# clone hits first, on both Linux and Windows.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (CPU torch)
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Import core library and load config
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import late_chunking_rag as lc
+          cfg = lc.RagConfig.load()
+          assert cfg.embed_model, "embed_model missing from config"
+          assert cfg.llm_timeout_s > 0
+          assert cfg.min_chunk_tokens >= 0
+          chunks, spans = lc.LateChunkingEmbedder._merge_tiny_spans(
+              ["# Title", "A real sentence with enough tokens to stand alone."],
+              [(1, 4), (4, 20)], 8)
+          assert len(chunks) == 1 and spans == [(1, 20)], "tiny-span merge broken"
+          print("import + config + merge OK")
+          EOF
+
+      - name: Split a tiny document (source_docs -> docs)
+        shell: bash
+        run: |
+          printf '# CI test document\n\nHello world. This is a small file for the split check.\n' > source_docs/ci_test.md
+          python split_docs.py
+          test -d docs/ci_test || { echo "docs/ci_test missing"; exit 1; }
+          ls docs/ci_test
+          echo "split OK"
