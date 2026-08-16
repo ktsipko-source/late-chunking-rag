@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 import sys
 import time
 import warnings
@@ -601,7 +602,10 @@ class LateChunkingEmbedder:
         self.max_tokens = max_tokens
         # Spans shorter than this merge into the following span (0 = off).
         self.min_chunk_tokens = min_chunk_tokens
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        # Auto placement is VRAM-AWARE: take the GPU only when the model
+        # actually fits in the free VRAM, else CPU (never crash on a GPU
+        # that a llama-server already fills). An explicit device wins.
+        self.device = device or self._auto_device()
         suffix = "  (offline / local only)" if local_only else ""
         print(f"[Embedder] Loading '{model_id}' on {self.device} …{suffix}")
 
@@ -609,7 +613,13 @@ class LateChunkingEmbedder:
             tok = AutoTokenizer.from_pretrained(
                 model_id, trust_remote_code=True, local_files_only=offline)
             mdl = AutoModel.from_pretrained(
-                model_id, trust_remote_code=True, local_files_only=offline).to(self.device)
+                model_id, trust_remote_code=True, local_files_only=offline)
+            try:
+                mdl = mdl.to(self.device)
+            except torch.cuda.OutOfMemoryError:
+                print("[Embedder] GPU out of memory while loading — using CPU.")
+                self.device = "cpu"
+                mdl = mdl.to("cpu")
             return tok, mdl
 
         if local_only:
@@ -642,6 +652,60 @@ class LateChunkingEmbedder:
         self.model.eval()
         self.hidden_dim: int = self.model.config.hidden_size
         print(f"[Embedder] Ready. hidden_dim={self.hidden_dim}")
+
+    @staticmethod
+    def _gpu_free_gb() -> Optional[float]:
+        """Free VRAM in GB. nvidia-smi is the authority: it sees ALL
+        processes. torch.cuda.mem_get_info() on Windows (WDDM) reports a
+        per-process virtual view and misses a llama-server's usage entirely
+        — trusting it puts the embedder on a full GPU, where it silently
+        spills into slow shared system memory. Returns None when unknown."""
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.free",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5)
+            if out.returncode == 0:
+                return int(out.stdout.strip().splitlines()[0]) / 1024
+        except Exception:
+            pass
+        try:
+            free_b, _total = torch.cuda.mem_get_info()
+            return free_b / (1024 ** 3)
+        except Exception:
+            return None
+
+    @classmethod
+    def _auto_device(cls, min_free_gb: float = 5.0) -> str:
+        """GPU only when the embedder actually FITS: ~2.3 GB of weights plus
+        activation memory for 8K-token documents (~1-2 GB) plus margin. The
+        bar is deliberately high: on Windows/WDDM an idle llama-server gets
+        paged out and the "free" VRAM is a mirage — loading into it starts a
+        paging war that makes GPU embedding SLOWER than CPU (measured:
+        4.8 s vs ~1 s retrieval). Query embedding on CPU costs well under a
+        second, so CPU is the safe choice on a busy GPU."""
+        if not torch.cuda.is_available():
+            return "cpu"
+        free_gb = cls._gpu_free_gb()
+        if free_gb is None or free_gb >= min_free_gb:
+            return "cuda"
+        print(f"[Embedder] GPU busy ({free_gb:.1f} GB free, "
+              f"~{min_free_gb:.0f} GB needed) — using CPU.")
+        return "cpu"
+
+    def _run_model(self, enc):
+        """Forward pass with an out-of-memory safety net: if the GPU fills up
+        mid-embedding (another process grabbed VRAM after load), move the
+        model to CPU once and retry — never crash."""
+        try:
+            return self.model(**enc)
+        except torch.cuda.OutOfMemoryError:
+            print("[Embedder] GPU ran out of memory mid-embedding — "
+                  "moving to CPU and retrying.")
+            self.device = "cpu"
+            self.model = self.model.to("cpu")
+            torch.cuda.empty_cache()
+            return self.model(**enc.to("cpu"))
 
     # ------------------------------------------------------------------
     # 4a. Span annotation  -  paragraph -> sentence -> token boundaries
@@ -807,7 +871,7 @@ class LateChunkingEmbedder:
                 stacklevel=2,
             )
 
-        output = self.model(**enc)
+        output = self._run_model(enc)
         # Shape: [1, seq_len, hidden_dim]
         return output.last_hidden_state
 
@@ -901,7 +965,7 @@ class LateChunkingEmbedder:
             max_length=self.max_tokens,
             padding=False,
         ).to(self.device)
-        hidden = self.model(**enc).last_hidden_state   # [1, seq_len, hidden]
+        hidden = self._run_model(enc).last_hidden_state   # [1, seq_len, hidden]
 
         ids = enc["input_ids"][0].tolist()
         special = set(self.tokenizer.all_special_ids)

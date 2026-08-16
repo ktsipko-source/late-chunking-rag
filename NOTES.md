@@ -1525,7 +1525,8 @@ they describe your private content.
 run_rag_eval.bat / ./run_rag_eval.sh              # full eval (needs a server)
 run_rag_eval.bat --retrieval-only                 # no server needed
 run_rag_eval.bat --log-report                     # the weekly report (§19)
-run_rag_eval.bat --embed-device cpu               # keep the GPU for the model
+run_rag_eval.bat --embed-device cpu               # optional: force CPU (auto already
+                                                  #   picks CPU when free VRAM < ~5 GB)
 run_rag_eval.bat --save eval_results\baseline.json
 run_rag_eval.bat --compare eval_results\baseline.json     # deltas + regressions
 run_rag_eval.bat --min-hit-rate 0.9 --min-answer-rate 0.8 # gate: exit 1
