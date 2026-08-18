@@ -79,12 +79,30 @@ The proxy listens on `:8090` and forwards to the real server on `:8080`.
 
 ## How it works
 
-```
-source_docs/  --split_docs.py-->  docs/  --rag_learn.py-->  vector_cache_*.npz
-                                                                  |
-Copilot chat --> rag_proxy.py (:8090) --retrieve+rerank-----------+
-                      |                                           |
-                      +--> llama-server (:8080) <-- question + top chunks
+```mermaid
+flowchart TB
+    A["source_docs/<br>PDF, DOCX, HTML, MD, TXT,<br>RST, PY, JSON, CSV"] --> B["split_docs.py<br>split by real tokenizer"]
+    B --> C["docs/<br>embeddable parts"]
+    C --> D["rag_learn.py<br>bge-m3 late-chunk embedder"]
+    D --> E[("vector_cache_*.npz<br>packed vector store")]
+
+    F["VSCode Copilot chat"] --> G["rag_proxy.py :8090<br>OpenAI-compatible proxy"]
+    F2["any OpenAI client<br>(e.g. a chat web UI)"] --> G
+    H["Terminal REPL<br>rag_run.py"] --> G
+
+    G --> I["multi-query rewrite<br>(conversation-aware)"]
+    I --> J["hybrid retrieval<br>dense cosine + BM25 &rarr; RRF"]
+    E --> J
+    J --> K["bge-reranker-v2-m3<br>cross-encoder rerank ~90"]
+    K --> L["top_k chunks + neighbors"]
+    L --> M["llama-server :8080<br>any GGUF chat model"]
+    M --> N["answer with citations<br>(DocName, p. N)"]
+
+    G -.-> O["retrieval_log.jsonl<br>&rarr; rag_eval.py"]
+    P["rag.json<br>single source of truth"] -.-> G
+    P -.-> D
+    P -.-> M
+    Q["smoke_test.py<br>health check"] -.-> G
 ```
 
 Retrieval per question: embed the question (CPU) → hybrid search over all
