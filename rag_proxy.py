@@ -63,7 +63,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    # line_buffering: the per-request [RAG] ON/OFF lines must appear the
+    # moment they are printed, also when stdout is piped (not a console).
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace",
+                           line_buffering=True)
 
 import requests
 
@@ -244,27 +247,39 @@ def _last_user_text(messages: list) -> tuple[int, str]:
     return -1, ""
 
 
-# Copilot wraps the chat with machinery we should NOT treat as a question:
-# pasted file context, and internal "housekeeping" calls like generating a
-# chat title. We skip RAG for those, and we embed the user's REAL question
-# (not pasted file contents) so retrieval stays on-topic.
+# Chat clients wrap the conversation with machinery we should NOT treat as a
+# question: pasted file context, and internal "housekeeping" calls like
+# generating a chat title or compacting the history. We skip RAG for those,
+# and we embed the user's REAL question (not pasted file contents) so
+# retrieval stays on-topic. Each marker maps to a label for the log line, so
+# the console shows WHY the documents were not used.
 _ATTACH_RE = re.compile(r"<attachments>.*?</attachments>", re.DOTALL | re.IGNORECASE)
 _OPENFILE_RE = re.compile(r"This is the currently open file:.*", re.DOTALL | re.IGNORECASE)
 _UTILITY_MARKERS = (
-    "reply with a title",
-    "a title for the chat",
-    "title for this conversation",
-    "summarize the conversation",
-    "concise, short title",
-    "short, descriptive title",
+    # GitHub Copilot chat internals
+    ("reply with a title",            "Copilot chat-title"),
+    ("a title for the chat",          "Copilot chat-title"),
+    ("title for this conversation",   "Copilot chat-title"),
+    ("summarize the conversation",    "Copilot summary"),
+    ("concise, short title",          "Copilot chat-title"),
+    ("short, descriptive title",      "Copilot chat-title"),
+    # dsh (DeepSeek Harness) internals — exact phrases from its source:
+    # session-title-llm frames its request with this line, and
+    # compaction-basic appends this instruction as the final user message.
+    ("generate the session title",    "dsh session-title"),
+    ("acting as a compaction engine", "dsh compaction"),
 )
 
 
-def _is_utility(text: str) -> bool:
-    """True for Copilot's internal calls (chat-title/summary generation) where
-    document context is irrelevant and should not be injected."""
+def _utility_kind(text: str) -> str | None:
+    """Label of the internal housekeeping call this text belongs to (chat
+    title, history compaction, ...), or None for a real user question.
+    Document context is irrelevant to these calls and is not injected."""
     low = text.lower()
-    return any(m in low for m in _UTILITY_MARKERS)
+    for marker, kind in _UTILITY_MARKERS:
+        if marker in low:
+            return kind
+    return None
 
 
 # --- Human-friendly page citations -----------------------------------------
@@ -367,16 +382,20 @@ def _inject_rag(body: dict) -> dict:
 
     idx, raw_query = _last_user_text(messages)
     if idx < 0 or not raw_query.strip():
+        print("[RAG] OFF — no user question in this request; passthrough")
         return body
 
-    # Skip RAG for Copilot's internal housekeeping (e.g. chat-title generation).
-    if _is_utility(raw_query):
-        print("[RAG] skip — Copilot utility request (e.g. title); passthrough")
+    # Skip RAG for the client's internal housekeeping (chat-title generation,
+    # history compaction, ...) — the documents are irrelevant to those calls.
+    kind = _utility_kind(raw_query)
+    if kind:
+        print(f"[RAG] OFF — internal {kind} call; passthrough")
         return body
 
     # Pick up any knowledge added to docs/ since the last question.
     _refresh_docs()
     if not rag.store._chunks:
+        print("[RAG] OFF — document store is empty; passthrough")
         return body
 
     # Embed the user's ACTUAL words (strip pasted attachments / open-file dumps),
@@ -401,6 +420,8 @@ def _inject_rag(body: dict) -> dict:
     with _embed_lock:
         hits = rag.retrieve_for_context(query, history=history)
     if not hits:
+        print(f"[RAG] OFF — nothing relevant found for: {query[:70]!r}; "
+              f"passthrough")
         return body
 
     context = "\n\n---\n\n".join(
@@ -444,7 +465,8 @@ def _inject_rag(body: dict) -> dict:
     else:
         messages[idx] = {**messages[idx], "content": preamble + str(orig or "")}
 
-    print(f"[RAG] injected {len(hits)} chunk(s) for: {query[:70]!r}")
+    print(f"[RAG] ON — {len(hits)} chunk(s) from the documents injected "
+          f"for: {query[:70]!r}")
     return body
 
 

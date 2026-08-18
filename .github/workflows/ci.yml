@@ -47,6 +47,10 @@ jobs:
           print("import + config + merge OK")
           EOF
 
+      - name: Proxy utility-filter tests (unit stages; live stage auto-skips)
+        shell: bash
+        run: python test_proxy_filter.py
+
       - name: Split a tiny document (source_docs -> docs)
         shell: bash
         run: |
