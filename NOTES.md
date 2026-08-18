@@ -118,10 +118,20 @@ The proxy can serve other computers on the same home Wi‑Fi/LAN:
    point it at *this PC's* LAN IP:
    ```json
    "github.copilot.llm-gateway.serverUrl": "http://<this-PC-LAN-IP>:8090/v1",
-   "github.copilot.llm-gateway.extraModelOptions": { "model": "Qwen3.6-27B-Q3_K_S.gguf" }
+   "github.copilot.llm-gateway.extraModelOptions": { "model": "Qwen3.8-27B-Q3_K_S.gguf" }
    ```
    Test it in a browser there: `http://<this-PC-LAN-IP>:8090/v1/models` should
    list the model. (This PC's own VSCode keeps using `localhost:8090`.)
+
+**Context-window emulation.** The proxy tells Copilot the model has a 256K
+window (`meta.n_ctx = 262144` in the `/v1/models` reply), even when
+llama-server really runs less (e.g. `--ctx-size 81920`). This stops Copilot
+from aborting the chat when its context estimate fills up. The proxy makes
+each request truly fit the real window: it drops the oldest turns (rolling
+window) and caps `max_tokens`. Set `ADVERTISED_CTX` in `rag_proxy.py` to
+change the advertised size. Keep
+`"github.copilot.llm-gateway.defaultMaxTokens": 262144` in settings.json in
+sync with it.
 
 > **No password.** On `0.0.0.0` anyone on the home LAN who reaches port 8090 can
 > query your `docs/` and model — fine on a trusted home network, not on shared/
@@ -484,7 +494,8 @@ RAG_project\vector_cache_<embed-model>.npz
 The cache is keyed by the **embedding** model's folder name (e.g. `vector_cache_bge-m3.npz`),
 not the chat LLM — so the same cache is reused no matter which model you run.
 Each entry stores: chunk text, token span, the 1 024-dim vector,
-`source_doc` (filename), `source_path` (full path), and `source_mtime`
+`source_doc` (filename, for display), `source_path` (full path — the key
+used to replace a file's stale chunks on re-embed), and `source_mtime`
 (file modification timestamp at embed time).
 
 **Format (v2):** a compressed NumPy `.npz` — one packed `float32 [N, 1024]`
@@ -523,7 +534,7 @@ Only the changed file is re-embedded. All others are skipped silently.
 
 | Component | Changed? | Location |
 |-----------|----------|----------|
-| `Qwen3.6-27B-Q3_K_S.gguf` | **Never** | `.lmstudio/models/` |
+| `Qwen3.8-27B-Q3_K_S.gguf` | **Never** | `.lmstudio/models/` |
 | `mmproj-F32.gguf` | **Never** | same folder |
 | `BAAI/bge-m3` weights | **Never** | `~/.cache/huggingface/` |
 | **`vector_cache_*.npz`** | **Yes** — grows/updates with docs | `RAG_project/` |
@@ -816,8 +827,9 @@ You can override it by setting `"system_prompt"` in `rag.json`
   512-token budget that trace eats the whole budget → empty answer. It only
   *appeared* to work in `smoke_test.py` because that script uses 2048 tokens
   (enough to think AND answer). `enable_thinking=false` gives 0 thinking chars
-  and a clean answer at 512 tokens. (`smoke_test.py` still uses the `/no_think`
-  token + 2048 tokens and is left as-is — the user's trusted baseline.)
+  and a clean answer at 512 tokens. (Fixed 2026-08-18: `smoke_test.py` now uses
+  the same `enable_thinking` gate as the pipeline; the dead `/no_think` token
+  is gone, and it no longer pollutes the query embedding. See §21.)
 - **Gating:** only sent for `qwen3`/`qwopus` model ids; reasoning models
   (DeepSeek-R1, QwQ) and everything else are left alone (flag not sent).
 - **Config:** `"no_think": true` in `rag.json` (default true). Set false to let
@@ -991,7 +1003,7 @@ python rag_run.py
 
 First run — embeds all docs, saves cache:
   [Embedder] Ready. hidden_dim=1024
-  [Connected]  Qwen3.6-27B-Q3_K_S.gguf  |  ctx=65,536
+  [Connected]  Qwen3.8-27B-Q3_K_S.gguf  |  ctx=65,536
   [Cache] Saved 28 chunks → vector_cache_bge-m3.npz
      ✓  YOUR docs/ FOLDER IS LOADED AND READY — just ask.
   >
@@ -1185,7 +1197,9 @@ For higher-throughput or multi-user scenarios, replace `InMemoryVectorStore` wit
 - **pgvector** — PostgreSQL extension for SQL-native vector search
 
 The interface is: `upsert(chunks)`, `search(query_vec, top_k)`,
-`remove_by_source(source_doc)` — drop-in replacement.
+`remove_by_source(source_path)` — drop-in replacement. Removal keys on the
+FULL file path, not the bare filename: same-named files in different folders
+(e.g. `docs/<A>/part_01.md` and `docs/<B>/part_01.md`) must never collide.
 
 ### Switch embedding model
 1. Change `embed_model` in `rag.json`
@@ -1565,11 +1579,13 @@ changed.
 ## 19. Observability + agentic retry
 
 **Retrieval log (`"retrieval_log": true`).** Every question — proxy and REPL —
-appends one JSON line to `retrieval_log.jsonl`: the question, the expanded
-queries, the retrieved sources with reranker scores, timing, and whether the
-agentic retry fired. The file is git-ignored (it records your real
-questions). Logging failures are swallowed — observability never breaks
-retrieval.
+appends EXACTLY ONE JSON line to `retrieval_log.jsonl`: the question, the
+expanded queries, the retrieved sources with reranker scores, timing, and
+whether the agentic retry fired. (The REPL retrieves once and passes the hits
+into `query(hits=...)`, so the log never double-counts and the chunks it shows
+are the chunks the answer used — see §21.) The file is git-ignored (it records
+your real questions). Logging failures are swallowed — observability never
+breaks retrieval.
 
 Read it with:
 
@@ -1649,4 +1665,48 @@ Rules that keep the loop honest:
   the work list.
 - The saved results record the config, so every comparison states exactly
   what changed.
+
+---
+
+## 21. Code-review fixes (2026-08-18)
+
+A full code review found one real bug and several consistency gaps. All are
+fixed. What changed and why:
+
+**Stale-chunk removal keys on the full path.**
+`InMemoryVectorStore.remove_by_source()` matched on `source_doc` (the bare
+filename). Two folders can hold a file with the same name
+(`docs/<A>/part_01.md` and `docs/<B>/part_01.md`). Re-embedding one file then
+silently deleted the other folder's chunks. The method now matches on
+`source_path` (the full path), which is unique per file. An empty path is a
+guarded no-op, so in-memory chunks (their `source_path` is `""`) can never be
+mass-deleted. Old caches already store `source_path` — no re-embed needed.
+
+**One retrieval per question in the REPL.**
+`rag_run.py` now uses the full `retrieve_for_context()` path (multi-query +
+hybrid + rerank + retry + neighbors), the same as the proxy. It passes the
+hits into `query(raw, hits=hits)`, so retrieval runs ONCE: one line in
+`retrieval_log.jsonl`, and the chunks printed on screen are the chunks the
+answer used. Before, the REPL showed a bare dense search and never fed the
+log.
+
+**One thinking gate, defined once.**
+The Qwen3/Qwopus `enable_thinking` gate lived in two copies (pipeline and
+proxy) and could drift. Both now call the shared module-level
+`model_understands_no_think()` in `late_chunking_rag.py`.
+
+**The eval harness reads the same cache as everyone else.**
+`rag_eval.py` built its cache path by hand. It now calls `cache_path_for()`,
+which also handles the `embed_model_path` override — so the eval can never
+look at a differently-named cache than the proxy/REPL write.
+
+**Smoke test: cache reuse + a fresh-embed probe.**
+`smoke_test.py` Stage 7 loads the shared vector cache first, then ingests only
+new or changed files (before, every run re-embedded the whole corpus). Because
+a full cache hit would leave the document-embedding path untested, Stage 7
+also embeds one small in-memory probe text on EVERY run (tokenize →
+full-document forward pass → span pooling) and removes it again. The dead
+`/no_think` token is gone from the test (see §8); Stage 9 uses the
+`enable_thinking` gate, like the pipeline. Re-certify the baseline with a full
+9/9 run next time the model server is up.
 

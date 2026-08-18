@@ -58,6 +58,7 @@ import json
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -68,6 +69,7 @@ import requests
 
 from late_chunking_rag import (
     LateChunkingRAGPipeline, RagConfig, CONFIG_PATH, cache_path_for,
+    model_understands_no_think,
 )
 
 # ---------------------------------------------------------------------------
@@ -81,6 +83,16 @@ PROXY_PORT = 8090   # the port Copilot will point at (NOT 8080)
 # port can query your docs and model. Keep it on a trusted network, and a
 # Windows Firewall inbound rule for TCP 8090 (Private profile) must allow it.
 PROXY_HOST = "0.0.0.0"
+
+# Context-window emulation. Copilot reads the window size from /v1/models
+# (meta.n_ctx) and STOPS the conversation with an error once it believes the
+# window is full. We advertise the model's full TRAINED window (Qwen3.8:
+# 262144) so Copilot never stops itself, while the real server keeps running
+# a smaller window (e.g. 81920 for VRAM). _fit_to_ctx() bridges the gap: it
+# drops the OLDEST turns and caps max_tokens so every request truly fits.
+ADVERTISED_CTX = 262144   # what Copilot is told (the model's n_ctx_train)
+CTX_MARGIN = 1536         # headroom for chat template / special tokens
+MIN_OUTPUT_TOKENS = 1024  # always keep at least this much room for the answer
 
 config = RagConfig.load(CONFIG_PATH)
 if _GPU_FOR_RERANK:
@@ -188,11 +200,10 @@ _embed_lock = threading.Lock()
 def _qwen_thinking_model(model_id: str) -> bool:
     """True only for Qwen3/Qwopus ids (whose chat template has an
     enable_thinking switch); reasoning models and everything else are skipped.
-    Mirrors LateChunkingRAGPipeline._model_understands_no_think()."""
-    mid = (model_id or "").lower()
-    if any(x in mid for x in ("deepseek", "r1", "qwq")):
-        return False
-    return ("qwen3" in mid) or ("qwopus" in mid)
+    Delegates to the shared model_understands_no_think() in late_chunking_rag
+    so the gate is defined in exactly one place and can't drift between the
+    proxy and the pipeline."""
+    return model_understands_no_think(model_id)
 
 
 def _refresh_docs() -> None:
@@ -438,6 +449,117 @@ def _inject_rag(body: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Context-window emulation (advertise 256K, really run the server's window)
+# ---------------------------------------------------------------------------
+_real_ctx_cache = {"value": None, "ts": 0.0}
+
+def _real_ctx() -> int:
+    """The window llama-server ACTUALLY runs (its --ctx-size), read from
+    /v1/models and cached for 60 s so a server restart with a different
+    --ctx-size is picked up without restarting the proxy."""
+    now = time.monotonic()
+    if _real_ctx_cache["value"] and now - _real_ctx_cache["ts"] < 60:
+        return _real_ctx_cache["value"]
+    try:
+        doc = requests.get(f"{UPSTREAM}/v1/models", timeout=5).json()
+        n_ctx = int(doc["data"][0]["meta"]["n_ctx"])
+        _real_ctx_cache.update(value=n_ctx, ts=now)
+        return n_ctx
+    except Exception:
+        return _real_ctx_cache["value"] or 81920  # last known, else safe default
+
+
+def _spoof_models(raw: bytes) -> bytes:
+    """Rewrite the /v1/models reply so every model advertises ADVERTISED_CTX.
+    Copilot budgets the conversation from this number; _fit_to_ctx() below
+    makes sure the real (smaller) server window is never actually exceeded."""
+    try:
+        doc = json.loads(raw)
+        for entry in doc.get("data", []):
+            meta = entry.get("meta")
+            if isinstance(meta, dict) and "n_ctx" in meta:
+                meta["n_ctx"] = ADVERTISED_CTX
+        return json.dumps(doc).encode("utf-8")
+    except Exception:
+        return raw
+
+
+def _msg_chars(m) -> int:
+    c = m.get("content")
+    if isinstance(c, str):
+        return len(c)
+    if isinstance(c, list):
+        return sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
+    return len(str(c or ""))
+
+
+def _est_tokens(chars: int) -> int:
+    # ~3 chars/token is deliberately pessimistic for mixed English + code:
+    # overestimating keeps the request safely inside the real window.
+    return chars // 3 + 8
+
+
+def _fit_to_ctx(body):
+    """Make a chat request fit the REAL server window even though Copilot
+    was told ADVERTISED_CTX. Two steps:
+      1. If the prompt alone is too big, drop the OLDEST non-system messages
+         (rolling window) — the system prompt, the RAG-injected final message
+         and the most recent turns survive.
+      2. Cap max_tokens to the space that is left, so llama-server never
+         rejects with 'request exceeds the available context size'."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return body
+    budget = _real_ctx() - CTX_MARGIN
+
+    est = [_est_tokens(_msg_chars(m)) for m in messages]
+    total = sum(est)
+
+    if total + MIN_OUTPUT_TOKENS > budget:
+        # Drop oldest first; never drop system messages or the last 2 turns.
+        keep = [True] * len(messages)
+        dropped = 0
+        for i, m in enumerate(messages):
+            if total + MIN_OUTPUT_TOKENS <= budget:
+                break
+            if m.get("role") == "system" or i >= len(messages) - 2:
+                continue
+            keep[i] = False
+            total -= est[i]
+            dropped += 1
+        if dropped:
+            print(f"[CTX] conversation over the real {_real_ctx()}-token window "
+                  f"— dropped the {dropped} oldest message(s), kept the rest")
+        messages = [m for i, m in enumerate(messages) if keep[i]]
+        body["messages"] = messages
+
+        # Last resort: a single message still bigger than the window gets its
+        # middle cut out (head + tail survive — the question sits at the end).
+        if total + MIN_OUTPUT_TOKENS > budget and messages:
+            i = max(range(len(messages)), key=lambda j: _msg_chars(messages[j]))
+            m = messages[i]
+            excess_chars = (total + MIN_OUTPUT_TOKENS - budget) * 3
+            c = m.get("content")
+            if isinstance(c, str) and len(c) > excess_chars + 2000:
+                half = (len(c) - excess_chars) // 2
+                messages[i] = {**m, "content":
+                               c[:half] + "\n...[trimmed to fit context]...\n"
+                               + c[-half:]}
+                total = sum(_est_tokens(_msg_chars(x)) for x in messages)
+                print(f"[CTX] trimmed the middle of one oversized message")
+
+    # Cap the answer budget to the space that is really left.
+    remaining = max(budget - total, 256)
+    requested = body.get("max_tokens") or body.get("max_completion_tokens")
+    fitted = min(int(requested), remaining) if requested else remaining
+    if requested and fitted < int(requested):
+        print(f"[CTX] max_tokens {requested} -> {fitted} (fits real window)")
+    body["max_tokens"] = fitted
+    body.pop("max_completion_tokens", None)
+    return body
+
+
+# ---------------------------------------------------------------------------
 # HTTP proxy
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -453,12 +575,15 @@ class Handler(BaseHTTPRequestHandler):
         except requests.RequestException as e:
             self.send_error(502, f"upstream unreachable: {e}")
             return
+        content = r.content
+        if r.status_code == 200 and self.path.split("?")[0].rstrip("/").endswith("/models"):
+            content = _spoof_models(content)
         self.send_response(r.status_code)
         self.send_header("Content-Type",
                          r.headers.get("Content-Type", "application/json"))
-        self.send_header("Content-Length", str(len(r.content)))
+        self.send_header("Content-Length", str(len(content)))
         self.end_headers()
-        self.wfile.write(r.content)
+        self.wfile.write(content)
 
     def do_GET(self):
         self._proxy_get()
@@ -472,6 +597,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 body = json.loads(raw or b"{}")
                 body = _inject_rag(body)
+                body = _fit_to_ctx(body)
                 raw = json.dumps(body).encode("utf-8")
             except Exception as e:
                 print(f"[RAG] injection skipped ({e}); forwarding unchanged")
