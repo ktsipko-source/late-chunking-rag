@@ -421,6 +421,24 @@ def cache_path_for(config: "RagConfig") -> Path:
     return PROJECT_DIR / f"vector_cache_{key}.npz"
 
 
+def model_understands_no_think(model_id: str) -> bool:
+    """
+    True only for model families whose chat template has an `enable_thinking`
+    switch — Qwen 3.x and Qwopus 3.x. Dedicated reasoning models (DeepSeek-R1,
+    QwQ) are meant to think, so they're excluded; every other model is skipped
+    too. Net effect: thinking is only toggled where the template supports it,
+    so the feature never alters a model it can't.
+
+    This is the ONE shared implementation of that gate, used by the pipeline
+    (LateChunkingRAGPipeline._model_understands_no_think) and by rag_proxy.py,
+    so the rule can't drift between the two front-ends.
+    """
+    mid = (model_id or "").lower()
+    if any(x in mid for x in ("deepseek", "r1", "qwq")):
+        return False
+    return ("qwen3" in mid) or ("qwopus" in mid)
+
+
 # ===========================================================================
 # 3. LIVE SERVER DISCOVERY  -  introspect whatever model is running
 # ===========================================================================
@@ -1393,18 +1411,28 @@ class InMemoryVectorStore:
     def load_json(self, path: Path, quiet: bool = False) -> bool:
         return self.load_cache(Path(path).with_suffix(".npz"), quiet=quiet)
 
-    def remove_by_source(self, source_doc: str) -> int:
+    def remove_by_source(self, source_path: str) -> int:
         """
-        Remove all chunks whose source_doc matches *source_doc*.
+        Remove all chunks whose source_path matches *source_path* (the full
+        absolute path of the file they were embedded from).
         Used when a document on disk has changed and must be re-embedded.
         Returns the number of chunks removed.
+
+        Keyed on source_path, NOT source_doc: source_doc is the bare filename
+        (e.g. "part_01.md"), which collides when the same name appears in more
+        than one folder (docs/<DocA>/part_01.md vs docs/<DocB>/part_01.md).
+        Matching on the filename would delete the OTHER folder's chunks too.
+        The absolute path is unique per file, so only the intended document's
+        chunks are removed. Chunks with no source_path (in-memory demo text)
+        are never matched.
         """
+        if not source_path:
+            return 0   # in-memory chunks have source_path="" — never mass-match them
         before = len(self._chunks)
-        self._chunks = [c for c in self._chunks if c.source_doc != source_doc]
+        self._chunks = [c for c in self._chunks if c.source_path != source_path]
         removed = before - len(self._chunks)
         if removed:
             self._touch()
-        # Re-index so chunk.index stays contiguous per source
         return removed
 
 
@@ -2059,17 +2087,13 @@ class LateChunkingRAGPipeline:
     def _model_understands_no_think(self) -> bool:
         """
         True only for model families whose chat template has an
-        `enable_thinking` switch — Qwen 3.x and Qwopus 3.x. Dedicated reasoning
-        models (DeepSeek-R1, QwQ) are meant to think, so they're excluded; every
-        other model is skipped too. Net effect: thinking is only toggled where
-        the template supports it, so the feature never alters a model it can't.
+        `enable_thinking` switch — Qwen 3.x and Qwopus 3.x. Delegates to the
+        shared module-level model_understands_no_think() so the gate is defined
+        in exactly one place (also used by rag_proxy.py).
         """
         if not self.llm_client:
             return False
-        mid = (self.llm_client.cfg.model_id or "").lower()
-        if any(x in mid for x in ("deepseek", "r1", "qwq")):
-            return False
-        return ("qwen3" in mid) or ("qwopus" in mid)
+        return model_understands_no_think(self.llm_client.cfg.model_id)
 
     def refresh_connection(self) -> Optional[str]:
         """
@@ -2172,8 +2196,10 @@ class LateChunkingRAGPipeline:
                 if current_mtime <= cached_mtime:
                     # File unchanged on disk - skip silently
                     continue
-                # File was modified - remove stale chunks and re-embed
-                removed = self.store.remove_by_source(p.name)
+                # File was modified - remove stale chunks and re-embed.
+                # Key on the full path (unique per file), not the bare name,
+                # so a same-named file in another folder is left untouched.
+                removed = self.store.remove_by_source(path_str)
                 print(f"[IngestDir] Updated: {p.name}  "
                       f"({removed} stale chunk(s) replaced)")
             else:
@@ -2242,7 +2268,9 @@ class LateChunkingRAGPipeline:
                 try:
                     if doc_path.stat().st_mtime <= self._ingested_docs[path_str]:
                         continue
-                    removed = self.store.remove_by_source(doc_path.name)
+                    # Key on the full path (unique per file), not the bare name,
+                    # so a same-named file in another folder is left untouched.
+                    removed = self.store.remove_by_source(path_str)
                     print(f"[Docs] Updated: {doc_path.name} "
                           f"({removed} stale chunk(s) replaced)")
                 except OSError:
@@ -2291,20 +2319,29 @@ class LateChunkingRAGPipeline:
         question: str,
         max_tokens: Optional[int] = None,
         verbose: bool = True,
+        hits: Optional[list["TextChunk"]] = None,
     ) -> str:
         """
         End-to-end RAG query:
           1. Embed the question.
           2. Retrieve top-k context-aware chunks via cosine similarity.
           3. Build prompt and call the LLM.
+
+        *hits*: pre-retrieved chunks from retrieve_for_context(). A front-end
+        that already retrieved (e.g. to display the chunks first) passes them
+        here so retrieval runs exactly ONCE per question — one line in
+        retrieval_log.jsonl, and the chunks shown to the user are the very
+        chunks the answer is built from. None (the default) retrieves here.
         """
         if not self.llm_client:
             raise RuntimeError(
                 "No LLM connected. Call connect() first (is llama-server running?)."
             )
 
-        # Steps 1+2: embed -> hybrid retrieve -> optional cross-encoder rerank.
-        hits = self.retrieve_for_context(question)
+        # Steps 1+2: embed -> hybrid retrieve -> optional cross-encoder rerank
+        # (skipped when the caller already did it and passed the hits in).
+        if hits is None:
+            hits = self.retrieve_for_context(question)
         if not hits:
             return "[RAG] Vector store is empty - ingest documents first."
 

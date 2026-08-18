@@ -58,7 +58,9 @@ from pathlib import Path
 PROJ = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJ))
 
-from late_chunking_rag import LateChunkingRAGPipeline, RagConfig   # noqa: E402
+from late_chunking_rag import (   # noqa: E402
+    LateChunkingRAGPipeline, RagConfig, cache_path_for,
+)
 
 EVAL_SET_PATH = PROJ / "eval_set.json"
 RESULTS_DIR = PROJ / "eval_results"
@@ -218,7 +220,10 @@ def main() -> int:
     rag = LateChunkingRAGPipeline(config)
 
     # Load the same cache the proxy/REPL use; ingest if it is missing.
-    cache = PROJ / f"vector_cache_{Path(config.embed_source()).name}.npz"
+    # cache_path_for() is the single shared implementation (handles the
+    # embed_model_path override and local-folder sanitisation), so the eval
+    # harness always reads the exact cache the other front-ends write.
+    cache = cache_path_for(config)
     if not rag.store.load_cache(cache, quiet=True):
         docs = config.resolved_docs_dir()
         if docs and docs.exists():

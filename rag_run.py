@@ -424,8 +424,12 @@ while True:
     print("[Retrieving...]", end="\r", flush=True)
 
     try:
-        q_vec = rag.embedder.embed_query(raw)
-        hits  = rag.store.search(q_vec, top_k=rag.top_k)
+        # Use the SAME full retrieval path the proxy uses (multi-query
+        # expansion -> hybrid dense+BM25 -> cross-encoder rerank -> agentic
+        # retry -> neighbor expansion), not a bare dense search. This keeps the
+        # terminal REPL and the Copilot proxy behaving identically, and feeds
+        # retrieval_log.jsonl so rag_eval.py --log-report sees REPL questions.
+        hits = rag.retrieve_for_context(raw)
 
         print(f"[Retrieved {len(hits)} chunk(s)]")
         for i, h in enumerate(hits):
@@ -433,12 +437,16 @@ while True:
             print(f"  [{i+1}] {h.source_doc}  tokens {h.token_start}-{h.token_end}")
             print(f"       {preview}...")
 
-        answer = rag.query(raw, verbose=False)
+        # Pass the hits in so query() does NOT retrieve a second time:
+        # one retrieval per question, one retrieval_log.jsonl line, and the
+        # chunks displayed above are exactly the chunks the answer uses.
+        answer = rag.query(raw, verbose=False, hits=hits)
         dt = time.monotonic() - t0
 
         print()
         print(_wrap(answer))
-        print(f"\n  ({dt:.1f}s | {rag.top_k} chunks retrieved)")
+        print(f"\n  ({dt:.1f}s | {len(hits)} chunk(s) retrieved)")
 
     except Exception as exc:
         print(f"[Error] {exc}")
+

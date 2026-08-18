@@ -131,7 +131,7 @@ print("\n[Stage 4]  RAG pipeline import")
 try:
     sys.path.insert(0, str(PROJ))
     from late_chunking_rag import (
-        LateChunkingRAGPipeline, RagConfig, DOCS_DIR, DocumentLoader
+        LateChunkingRAGPipeline, RagConfig, DocumentLoader, cache_path_for
     )
     config = RagConfig.load()
     check(True, "late_chunking_rag imported OK", "")
@@ -170,10 +170,19 @@ check(connected,
 # ---------------------------------------------------------------------------
 print("\n[Stage 7]  Ingest documents from docs/")
 if len(doc_files) > 0:
+    # Use the SAME shared vector cache the proxy/REPL use (keyed by the
+    # embedding model), so a prior rag_learn.py run is reused and only
+    # new/changed files are embedded — not the whole corpus from scratch.
+    CACHE_FILE = cache_path_for(config)
     t0 = time.monotonic()
     try:
-        # Load cache if present
-        CACHE_FILE = PROJ / f"vector_cache_smoke_test.json"
+        # Restore the shared cache first (instant; no GPU work).
+        if rag.store.load_cache(CACHE_FILE, quiet=True):
+            for c in rag.store._chunks:
+                if c.source_path and c.source_mtime:
+                    rag._ingested_docs[c.source_path] = c.source_mtime
+            inf(f"restored {len(rag.store._chunks)} chunk(s) from {CACHE_FILE.name}")
+        # Then pick up new/changed files (mtime-aware: unchanged ones skip).
         n_ingested = rag.ingest_dir(DOCS)
         dt = time.monotonic() - t0
         total = len(rag.store._chunks)
@@ -182,6 +191,27 @@ if len(doc_files) > 0:
               "no chunks created — check DocumentLoader output above")
         for doc in sorted(rag._ingested_docs):
             inf(f"  ingested: {Path(doc).name}")
+
+        # Coverage probe: when the shared cache satisfies every file above,
+        # nothing gets embedded and the document-embedding path goes untested.
+        # Embed one small in-memory text so EVERY smoke run exercises late
+        # chunking end to end (tokenize -> full-document forward pass -> span
+        # pooling), then remove the probe so later stages see only real docs.
+        PROBE_ID = "__smoke_probe__"
+        t0 = time.monotonic()
+        n_before = len(rag.store._chunks)
+        rag.ingest_text(
+            "Late chunking embeds the whole document in one forward pass, "
+            "then pools each chunk's token span from the shared hidden "
+            "states, so every chunk vector carries full-document context.",
+            doc_id=PROBE_ID, source_path=PROBE_ID,
+        )
+        n_probe = len(rag.store._chunks) - n_before
+        rag.store.remove_by_source(PROBE_ID)
+        check(n_probe > 0,
+              f"embedding path OK — probe text embedded fresh "
+              f"({n_probe} chunk(s), {time.monotonic() - t0:.1f}s)",
+              "embed_document produced no chunks for the probe text")
     except Exception as e:
         check(False, "", f"ingestion failed: {e}")
 else:
@@ -196,12 +226,14 @@ if len(rag.store._chunks) > 0:
         f"What is the main topic or purpose of {doc_files[0].name}?"
         if doc_files else "What information is available?"
     )
-    # /no_think disables Qwen3 chain-of-thought for fast RAG answers
-    test_query_send = "/no_think " + test_query
+    # NOTE: no "/no_think" prefix here — that legacy token is a no-op on this
+    # llama-server (see NOTES.md §8). Thinking is disabled via
+    # chat_template_kwargs (enable_thinking=false) in generate() instead, and
+    # the query embedding must never carry control tokens anyway.
     inf(f"query: {test_query}")
     t0 = time.monotonic()
     try:
-        q_vec = rag.embedder.embed_query(test_query_send)
+        q_vec = rag.embedder.embed_query(test_query)
         hits  = rag.store.search(q_vec, top_k=3)
         dt = time.monotonic() - t0
         check(len(hits) > 0,
@@ -239,14 +271,21 @@ if len(rag.store._chunks) > 0 and rag.llm_client and server_ok:
             )
             prompt = f"### Retrieved Context\n{context}\n\n### Question\n{test_query}"
 
+        # enable_thinking=False is the real thinking switch (the "/no_think"
+        # token does nothing — NOTES.md §8). Only send it for model families
+        # whose chat template honours it — the pipeline's gate decides that.
+        enable_thinking = (
+            False if (config.no_think and rag._model_understands_no_think())
+            else None
+        )
         answer = rag.llm_client.generate(
             prompt,
             max_tokens=2048,
             system_prompt=(
-                "/no_think\n"
                 "You are a precise assistant. Answer in 2-3 sentences "
                 "using ONLY the provided context. Cite the source."
             ),
+            enable_thinking=enable_thinking,
         )
         dt = time.monotonic() - t0
         check(len(answer) > 10 and "[LLM Error]" not in answer,
