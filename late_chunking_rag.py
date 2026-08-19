@@ -482,7 +482,14 @@ class LlamaServerConfig:
 
     @property
     def display_name(self) -> str:
-        return self.model_id or "unknown"
+        """Model name for console output. llama-server often reports the id
+        as the GGUF's full filesystem path; show only the file name so
+        banners and logs never print local paths (requests still send the
+        full model_id on the wire — the server matches on it)."""
+        name = (self.model_id or "").strip()
+        if not name:
+            return "unknown"
+        return name.rstrip("\\/").replace("\\", "/").rsplit("/", 1)[-1] or name
 
     @property
     def summary(self) -> str:
