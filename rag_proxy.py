@@ -735,8 +735,23 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+class _QuietServer(ThreadingHTTPServer):
+    """Clients drop connections abruptly all the time — Copilot cancels
+    requests, PowerShell tears sockets down after an error status — and the
+    stock server prints a full stack trace for each. Those disconnects are
+    harmless (the request was already answered or never sent), so log them
+    as one line. Real errors still get the full traceback."""
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            print(f"[net] {client_address[0]}:{client_address[1]} dropped "
+                  f"the connection ({type(exc).__name__} — harmless)")
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
-    server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), Handler)
+    server = _QuietServer((PROXY_HOST, PROXY_PORT), Handler)
     print(f"[Proxy] Up on {PROXY_HOST}:{PROXY_PORT}. Ask in the Copilot chat box. "
           f"Ctrl+C to stop.\n")
     try:
