@@ -31,8 +31,11 @@ Answers appear in one of two places:
   hung one fails fast with a clear error.
 - **Model-agnostic**: connects to any running `llama-server` and reads the
   model name and context size live. No model is hard-coded.
-- **Copilot proxy** (`rag_proxy.py`): injects your document context into every
-  Copilot chat message, with page-level citations.
+- **Copilot proxy** (`rag_proxy.py`): injects your document context into
+  Copilot chat messages, with page-level citations. It strips Copilot's
+  agent-mode harness wrappers before retrieval, and a relevance gate skips
+  injection when the reranker finds nothing on-topic — coding chatter is
+  never slowed by off-topic excerpts.
 - **Fast vector cache**: packed `.npz` file; mtime-aware, so only new or
   changed files are re-embedded.
 - **Exact token budgets**: `split_docs.py` counts tokens with the real

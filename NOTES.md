@@ -137,6 +137,31 @@ sync with it.
 > query your `docs/` and model — fine on a trusted home network, not on shared/
 > public Wi‑Fi. The startup banner prints the exact `http://<LAN-IP>:8090/v1` to use.
 
+### When the proxy injects documents (and when it does not)
+
+The proxy prints one `[RAG] ON/OFF` line per request. It injects excerpts
+only for a message that looks like a real question about the documents:
+
+- **Harness wrappers are stripped first.** Copilot agent/edit mode wraps
+  each turn in `<context>` / `<reminderInstructions>` blocks with the real
+  question inside `<userRequest>`. Only the `<userRequest>` content is
+  embedded and rewritten; the wrapper never reaches retrieval (it used to
+  poison the query rewrite and could push the question past the embed cap).
+- **Internal client calls pass through.** Chat-title generation, history
+  compaction and similar housekeeping calls are recognized by marker
+  phrases and never get documents.
+- **Irrelevant messages pass through (relevance gate).** After reranking,
+  if even the best chunk scores below `RAG_MIN_SCORE` (0.0 — real document
+  questions score +3.7 and higher on this corpus, agent-loop chatter like
+  "Continue" scores -3 and lower), nothing is injected. This keeps agent
+  sessions fast: no 2000-token noise, no llama-server prefix-cache busting.
+  The gate judges the ranked hits *before* neighbor expansion (expanded
+  lists interleave chunks with stale scores) and is active only when
+  reranking is on.
+
+`test_proxy_filter.py` (33 checks) covers all three decisions, including a
+live stage against the running proxy.
+
 ---
 
 ## 0c. The four steps — Split · Learn · Serve · Ask

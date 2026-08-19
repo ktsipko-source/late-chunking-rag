@@ -688,6 +688,14 @@
   </div>
 
   <div class="callout success">
+    <span class="callout-icon">&#9878;</span>
+    <div class="callout-body">
+      <strong>Smart injection — one <code>[RAG] ON/OFF</code> line per request</strong>
+      <p>The proxy injects excerpts only for real document questions. Copilot's agent-mode harness wrappers (<code>&lt;context&gt;</code>, <code>&lt;reminderInstructions&gt;</code>) are stripped — only the <code>&lt;userRequest&gt;</code> text is searched. Internal calls (chat titles, compaction) pass through. And a <strong>relevance gate</strong> passes a message through when even the best reranked chunk scores below <code>RAG_MIN_SCORE</code> — so agent-loop chatter like "Continue" is never slowed by off-topic excerpts.</p>
+    </div>
+  </div>
+
+  <div class="callout success">
     <span class="callout-icon">&#127968;</span>
     <div class="callout-body">
       <strong>Use it from another device on your home network</strong>
