@@ -56,8 +56,9 @@ def check(condition, pass_msg, fail_msg):
 # unit tests must run in milliseconds on any machine, including CI.
 # ---------------------------------------------------------------------------
 _WANTED = {
-    "_ATTACH_RE", "_OPENFILE_RE", "_UTILITY_MARKERS",
-    "_utility_kind", "_last_user_text", "_clean_query",
+    "_ATTACH_RE", "_OPENFILE_RE", "_USERREQ_RE", "_WRAPPER_RES",
+    "_UTILITY_MARKERS",
+    "_utility_kind", "_last_user_text", "_clean_query", "_history_for",
 }
 
 def lift_proxy_functions():
@@ -183,6 +184,85 @@ check(_clean_query(raw) == "How do I cancel a scheduled switch reload?",
       f"_clean_query returned {_clean_query(raw)!r}")
 
 # ---------------------------------------------------------------------------
+# STAGE 3b: Copilot agent-mode wrapper — <userRequest> is the real question
+# ---------------------------------------------------------------------------
+print("\n[Stage 3b]  Copilot agent-mode wrapper handling")
+_history_for = ns["_history_for"]
+
+# The shape observed in retrieval_log.jsonl from real agent-mode traffic:
+# wrapper first, real question last.
+WRAP_CTX = ("<context>\nThe current date is 2026-08-19.\nTerminals:\n"
+            "Terminal: powershell\nTerminal: powershell\n</context>\n")
+WRAP_REM = ("<reminderInstructions>\nWhen using the insert_edit_into_file "
+            "tool, avoid repeating existing code, instead use a line comment "
+            "with `...existing code...` to represent regions of unchanged "
+            "code.\nIt is much faster to edit using the "
+            "replace_string_in_file tool.\n</reminderInstructions>\n")
+QUESTION = "How do I cancel a scheduled switch reload?"
+
+# 1. Full wrapper: only the <userRequest> content survives.
+wrapped = f"{WRAP_CTX}{WRAP_REM}<userRequest>\n{QUESTION}\n</userRequest>"
+got = _clean_query(wrapped)
+check(got == QUESTION,
+      "full agent-mode wrapper: <userRequest> extracted",
+      f"wrapper not stripped — got {got[:80]!r}")
+
+# 2. Regression for the 2000-char embed cap: a wrapper longer than the cap
+#    must not push the real question out of the embedded text.
+huge = (f"<context>{'x' * 1500}</context>"
+        f"<reminderInstructions>{'y' * 1500}</reminderInstructions>"
+        f"<userRequest>{QUESTION}</userRequest>")
+got = _clean_query(huge)[:2000]
+check(QUESTION in got,
+      "oversized wrapper: question survives the 2000-char embed cap",
+      "oversized wrapper: question truncated away before embedding")
+
+# 3. Wrapper blocks WITHOUT a <userRequest>: blocks are stripped, the loose
+#    text around them is kept.
+got = _clean_query(f"{WRAP_CTX}{WRAP_REM}{QUESTION}")
+check(got == QUESTION,
+      "no <userRequest>: <context>/<reminderInstructions> stripped",
+      f"blocks not stripped — got {got[:80]!r}")
+
+# 4. Degenerate input (wrapper only, no question): falls back to the
+#    original text instead of returning an empty query.
+got = _clean_query(WRAP_CTX)
+check(got != "",
+      "wrapper-only input: falls back to non-empty text",
+      "wrapper-only input: returned an empty query")
+
+# 5. UNCLOSED blocks (message truncated mid-wrapper, as seen in the
+#    retrieval log) must still be stripped, not leaked into retrieval.
+truncated = (f"{WRAP_CTX}<reminderInstructions>\nWhen using the "
+             f"insert_edit_into_file tool, avoid repeating exi")
+got = _clean_query(f"{QUESTION}\n{truncated}")
+check(got == QUESTION,
+      "unclosed wrapper block: stripped, no boilerplate leaks",
+      f"unclosed block leaked — got {got[:80]!r}")
+
+# 5b. Plain questions must pass through _clean_query untouched.
+got = _clean_query(QUESTION)
+check(got == QUESTION,
+      "plain question: unchanged",
+      f"plain question mangled — got {got[:80]!r}")
+
+# 6. History turns are cleaned the same way, so the rewrite step sees real
+#    conversation text, not harness boilerplate.
+msgs = [
+    {"role": "user",
+     "content": f"{WRAP_CTX}{WRAP_REM}<userRequest>What is a TDR "
+                f"test?</userRequest>"},
+    {"role": "assistant", "content": "A TDR test checks copper cabling."},
+    {"role": "user",
+     "content": f"{WRAP_CTX}<userRequest>{QUESTION}</userRequest>"},
+]
+hist = _history_for(msgs, 2)
+check(hist == [("user", "What is a TDR test?"),
+               ("assistant", "A TDR test checks copper cabling.")],
+      "_history_for: wrapped prior turns come out clean",
+      f"_history_for returned {hist!r}")
+
+# ---------------------------------------------------------------------------
 # STAGE 4: live integration (skipped when the proxy is not running)
 # ---------------------------------------------------------------------------
 print("\n[Stage 4]  Live proxy on :8090 (auto-skip when down)")
@@ -197,11 +277,26 @@ if not proxy_up:
     inf("proxy not running — integration checks skipped "
         "(start run_rag_proxy.bat to include them)")
 else:
+    # When the proxy requires API keys (opt-in), authenticate with the first
+    # active token from the local key store; otherwise any value passes.
+    token = "local"
+    keys_file = PROJ / "proxy_keys.json"
+    if keys_file.exists():
+        try:
+            entries = json.loads(
+                keys_file.read_text(encoding="utf-8")).get("keys", [])
+            active = [e["token"] for e in entries
+                      if e.get("active", True) and str(e.get("token", ""))]
+            if active:
+                token = active[0]
+        except Exception:
+            pass
+
     def ask(messages, max_tokens=80):
         r = requests.post(
             f"{PROXY_URL}/v1/chat/completions",
             headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer local"},
+                     "Authorization": f"Bearer {token}"},
             data=json.dumps({"model": "late-chunking-rag", "stream": False,
                              "max_tokens": max_tokens, "messages": messages}),
             timeout=180)

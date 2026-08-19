@@ -255,6 +255,23 @@ def _last_user_text(messages: list) -> tuple[int, str]:
 # the console shows WHY the documents were not used.
 _ATTACH_RE = re.compile(r"<attachments>.*?</attachments>", re.DOTALL | re.IGNORECASE)
 _OPENFILE_RE = re.compile(r"This is the currently open file:.*", re.DOTALL | re.IGNORECASE)
+# Copilot agent/edit mode wraps every user turn in harness blocks:
+#   <context>date, open terminals, ...</context>
+#   <reminderInstructions>edit-tool usage rules ...</reminderInstructions>
+#   <userRequest>the user's actual words</userRequest>
+# Only the <userRequest> content is the question. The wrapper comes FIRST in
+# the message, so without extraction it poisons the query-rewrite step AND
+# eats the 2000-char embed cap — a long wrapper pushes the real question out
+# of the embedded text entirely.
+# Each block also matches UNCLOSED (…|$): a message truncated mid-block must
+# still come out clean instead of leaking the boilerplate into retrieval.
+_USERREQ_RE = re.compile(r"<userRequest>(.*?)(?:</userRequest>|$)",
+                         re.DOTALL | re.IGNORECASE)
+_WRAPPER_RES = (
+    re.compile(r"<context>.*?(?:</context>|$)", re.DOTALL | re.IGNORECASE),
+    re.compile(r"<reminderInstructions>.*?(?:</reminderInstructions>|$)",
+               re.DOTALL | re.IGNORECASE),
+)
 _UTILITY_MARKERS = (
     # GitHub Copilot chat internals
     ("reply with a title",            "Copilot chat-title"),
@@ -322,10 +339,15 @@ def _cite(hit) -> str:
 
 
 def _clean_query(text: str) -> str:
-    """Strip Copilot's wrapper (attachments, open-file dump) so we embed the
-    user's actual words, not pasted file contents. Falls back to the original
-    if stripping leaves nothing."""
-    t = _ATTACH_RE.sub(" ", text)
+    """Strip the client's wrapper so we embed the user's actual words, not
+    harness boilerplate or pasted file contents. Copilot agent/edit mode puts
+    the real question in a <userRequest> block — when present, that block IS
+    the question. Falls back to the original if stripping leaves nothing."""
+    requests_ = _USERREQ_RE.findall(text)
+    t = "\n".join(p.strip() for p in requests_ if p.strip()) if requests_ else text
+    for rx in _WRAPPER_RES:
+        t = rx.sub(" ", t)
+    t = _ATTACH_RE.sub(" ", t)
     t = _OPENFILE_RE.sub(" ", t)
     t = t.strip()
     return t or text.strip()
