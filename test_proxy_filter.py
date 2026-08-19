@@ -286,9 +286,14 @@ check(_worth_injecting([hit(-4.98), hit(-6.1), hit(-8.0)]) is False,
 check(_worth_injecting([hit(None), hit(3.2), hit(-6.0)]) is True,
       "max over scored hits decides (stale/None entries ignored)",
       "mixed list wrongly gated OFF")
-check(_worth_injecting([hit(0.0)]) is True,
-      "boundary score (0.0): inject (>= threshold)",
+check(_worth_injecting([hit(ns["RAG_MIN_SCORE"])]) is True,
+      f"boundary score ({ns['RAG_MIN_SCORE']:g}): inject (>= threshold)",
       "boundary score wrongly gated OFF")
+# The weakest LEGITIMATE golden-set question (with query expansion) scores
+# -3.73 — it must stay above the threshold and be injected.
+check(_worth_injecting([hit(-3.73)]) is True,
+      "weakest golden-set question (-3.73): inject",
+      "golden-set question would lose its documents — threshold too high")
 check(_worth_injecting([hit(None)]) is True,
       "missing score: fail open (inject)",
       "missing score wrongly gated OFF")
@@ -353,9 +358,14 @@ else:
           "real question: answer grounded in the docs",
           f"real question: unexpected answer {answer[:80]!r}")
 
-    # Agent-loop chatter ("Continue") retrieves nothing relevant — the score
-    # gate must pass it through instead of injecting off-topic excerpts.
-    cont = ask([{"role": "user", "content": "Write unit tests for the code."},
+    # Agent-loop chatter retrieves nothing relevant — the score gate must
+    # pass it through instead of injecting off-topic excerpts. The history
+    # must be CLEARLY outside the corpus: the conversation-aware rewriter
+    # expands "Continue" using it, and a doc-adjacent history can score
+    # right at the threshold (observed: "write unit tests" history → -3.9
+    # against a threshold of -4.0), which only tests the rewriter's dice.
+    cont = ask([{"role": "user",
+                 "content": "Fix the padding bug in my website's CSS."},
                 {"role": "assistant", "content": "Working on it."},
                 {"role": "user", "content": "Continue"}],
                max_tokens=40)

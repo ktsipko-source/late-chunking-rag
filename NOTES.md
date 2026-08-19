@@ -151,13 +151,15 @@ only for a message that looks like a real question about the documents:
   compaction and similar housekeeping calls are recognized by marker
   phrases and never get documents.
 - **Irrelevant messages pass through (relevance gate).** After reranking,
-  if even the best chunk scores below `RAG_MIN_SCORE` (0.0 — real document
-  questions score +3.7 and higher on this corpus, agent-loop chatter like
-  "Continue" scores -3 and lower), nothing is injected. This keeps agent
-  sessions fast: no 2000-token noise, no llama-server prefix-cache busting.
-  The gate judges the ranked hits *before* neighbor expansion (expanded
-  lists interleave chunks with stale scores) and is active only when
-  reranking is on.
+  if even the best chunk scores below `RAG_MIN_SCORE` (-4.0 — measured with
+  query expansion on the golden set: every legitimate question scores -3.73
+  or higher, agent-loop chatter like "Continue" scores -4.1 to -8.9),
+  nothing is injected. This keeps agent sessions fast: no 2000-token noise,
+  no llama-server prefix-cache busting. The gate judges the ranked hits
+  *before* neighbor expansion (expanded lists interleave chunks with stale
+  scores) and is active only when reranking is on. The line is deliberately
+  low: a false inject only costs tokens, a false block silently produces an
+  uncited answer.
 
 `test_proxy_filter.py` (33 checks) covers all three decisions, including a
 live stage against the running proxy.

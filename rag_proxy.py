@@ -97,14 +97,17 @@ ADVERTISED_CTX = 262144   # what Copilot is told (the model's n_ctx_train)
 CTX_MARGIN = 1536         # headroom for chat template / special tokens
 MIN_OUTPUT_TOKENS = 1024  # always keep at least this much room for the answer
 
-# Injection gate. With reranking on, hit.score is the cross-encoder logit —
-# observed on this corpus: real document questions score +3.7 and higher,
-# off-topic chatter ("Continue", status talk from agent loops) scores -3 and
-# lower. When even the BEST hit is below this line, the documents are
-# irrelevant to the message: inject nothing instead of ~2000 tokens of noise
-# that also busts the llama-server prefix cache. Only used when reranking is
-# on — without it scores are RRF/cosine values on a different scale.
-RAG_MIN_SCORE = 0.0
+# Injection gate. With reranking on, hit.score is the cross-encoder logit.
+# Measured on the golden set WITH query expansion (how the proxy really
+# runs): every legitimate document question scores -3.73 or higher; live
+# agent-loop chatter ("Continue", status talk) scores -4.1 to -8.9. The
+# line sits between those ranges. When even the BEST hit is below it, the
+# documents are irrelevant to the message: inject nothing instead of ~2000
+# tokens of noise that also busts the llama-server prefix cache. Prefer
+# false injects over false blocks — a missed injection silently produces an
+# uncited answer, while a needless one only costs tokens. Only used when
+# reranking is on; without it scores are RRF/cosine on a different scale.
+RAG_MIN_SCORE = -4.0
 
 config = RagConfig.load(CONFIG_PATH)
 if _GPU_FOR_RERANK:
