@@ -97,6 +97,15 @@ ADVERTISED_CTX = 262144   # what Copilot is told (the model's n_ctx_train)
 CTX_MARGIN = 1536         # headroom for chat template / special tokens
 MIN_OUTPUT_TOKENS = 1024  # always keep at least this much room for the answer
 
+# Injection gate. With reranking on, hit.score is the cross-encoder logit —
+# observed on this corpus: real document questions score +3.7 and higher,
+# off-topic chatter ("Continue", status talk from agent loops) scores -3 and
+# lower. When even the BEST hit is below this line, the documents are
+# irrelevant to the message: inject nothing instead of ~2000 tokens of noise
+# that also busts the llama-server prefix cache. Only used when reranking is
+# on — without it scores are RRF/cosine values on a different scale.
+RAG_MIN_SCORE = 0.0
+
 config = RagConfig.load(CONFIG_PATH)
 if _GPU_FOR_RERANK:
     # GPU stays visible for the reranker only: pin the big embedder to CPU and
@@ -338,6 +347,21 @@ def _cite(hit) -> str:
     return f"{title}, {pg}" if pg else title
 
 
+def _worth_injecting(ranked_hits) -> bool:
+    """False when even the best retrieved chunk is irrelevant to the message
+    (reranker score below RAG_MIN_SCORE) — then the proxy passes the request
+    through instead of injecting off-topic excerpts. Judge the RANKED hits
+    from retrieve(), never a neighbor-expanded list: expansion interleaves
+    neighbor chunks whose .score is stale from earlier queries, so its first
+    element is not the best hit. Judged only when reranking is on; RRF/cosine
+    scores use a different scale."""
+    if not config.rerank:
+        return True
+    scores = [s for s in (getattr(h, "score", None) for h in ranked_hits)
+              if s is not None]
+    return not scores or max(scores) >= RAG_MIN_SCORE
+
+
 def _clean_query(text: str) -> str:
     """Strip the client's wrapper so we embed the user's actual words, not
     harness boilerplate or pasted file contents. Copilot agent/edit mode puts
@@ -439,11 +463,24 @@ def _inject_rag(body: dict) -> dict:
     # Single retrieval path (expand -> embed -> hybrid search per variant ->
     # RRF fuse -> optional cross-encoder rerank -> top_k). Held under the lock
     # because the embedder and the reranker must not overlap across threads.
+    # Ranked hits first (for the relevance gate), neighbor expansion after —
+    # expanded lists interleave chunks with stale scores (see _worth_injecting).
     with _embed_lock:
-        hits = rag.retrieve_for_context(query, history=history)
+        ranked = rag.retrieve(query, history=history)
+        if ranked and _worth_injecting(ranked) and rag.config.neighbor_chunks > 0:
+            hits = rag.store.expand_with_neighbors(
+                ranked, rag.config.neighbor_chunks)
+        else:
+            hits = ranked
     if not hits:
         print(f"[RAG] OFF — nothing relevant found for: {query[:70]!r}; "
               f"passthrough")
+        return body
+    if not _worth_injecting(ranked):
+        best = getattr(ranked[0], "score", None)
+        best_s = f"{best:.2f}" if best is not None else "n/a"
+        print(f"[RAG] OFF — best score {best_s} < {RAG_MIN_SCORE:g}, "
+              f"documents irrelevant to: {query[:60]!r}; passthrough")
         return body
 
     context = "\n\n---\n\n".join(

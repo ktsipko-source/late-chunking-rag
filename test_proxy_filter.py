@@ -57,8 +57,9 @@ def check(condition, pass_msg, fail_msg):
 # ---------------------------------------------------------------------------
 _WANTED = {
     "_ATTACH_RE", "_OPENFILE_RE", "_USERREQ_RE", "_WRAPPER_RES",
-    "_UTILITY_MARKERS",
+    "_UTILITY_MARKERS", "RAG_MIN_SCORE",
     "_utility_kind", "_last_user_text", "_clean_query", "_history_for",
+    "_worth_injecting",
 }
 
 def lift_proxy_functions():
@@ -263,6 +264,41 @@ check(hist == [("user", "What is a TDR test?"),
       f"_history_for returned {hist!r}")
 
 # ---------------------------------------------------------------------------
+# STAGE 3c: injection gate — irrelevant retrievals must NOT be injected
+# ---------------------------------------------------------------------------
+print("\n[Stage 3c]  Injection gate (reranker score threshold)")
+from types import SimpleNamespace
+
+_worth_injecting = ns["_worth_injecting"]
+# The lifted function reads the module-global `config`; give it a stub.
+ns["config"] = SimpleNamespace(rerank=True)
+
+hit = lambda s: SimpleNamespace(score=s)
+check(_worth_injecting([hit(5.7)]) is True,
+      "strong match (+5.7): inject",
+      "strong match wrongly gated OFF")
+check(_worth_injecting([hit(-4.98)]) is False,
+      "irrelevant best hit (-4.98, agent chatter): passthrough",
+      "irrelevant hit was NOT gated — noise would be injected")
+check(_worth_injecting([hit(-4.98), hit(-6.1), hit(-8.0)]) is False,
+      "all-negative ranked list: passthrough",
+      "all-negative list was NOT gated")
+check(_worth_injecting([hit(None), hit(3.2), hit(-6.0)]) is True,
+      "max over scored hits decides (stale/None entries ignored)",
+      "mixed list wrongly gated OFF")
+check(_worth_injecting([hit(0.0)]) is True,
+      "boundary score (0.0): inject (>= threshold)",
+      "boundary score wrongly gated OFF")
+check(_worth_injecting([hit(None)]) is True,
+      "missing score: fail open (inject)",
+      "missing score wrongly gated OFF")
+ns["config"] = SimpleNamespace(rerank=False)
+check(_worth_injecting([hit(-9.0)]) is True,
+      "rerank OFF: gate disabled (other score scale)",
+      "gate fired with rerank off — wrong score scale applied")
+ns["config"] = SimpleNamespace(rerank=True)
+
+# ---------------------------------------------------------------------------
 # STAGE 4: live integration (skipped when the proxy is not running)
 # ---------------------------------------------------------------------------
 print("\n[Stage 4]  Live proxy on :8090 (auto-skip when down)")
@@ -316,6 +352,17 @@ else:
     check("reload" in answer,
           "real question: answer grounded in the docs",
           f"real question: unexpected answer {answer[:80]!r}")
+
+    # Agent-loop chatter ("Continue") retrieves nothing relevant — the score
+    # gate must pass it through instead of injecting off-topic excerpts.
+    cont = ask([{"role": "user", "content": "Write unit tests for the code."},
+                {"role": "assistant", "content": "Working on it."},
+                {"role": "user", "content": "Continue"}],
+               max_tokens=40)
+    ptok = cont["usage"]["prompt_tokens"]
+    check(ptok < 500,
+          f"agent chatter 'Continue': passthrough (prompt_tokens={ptok})",
+          f"agent chatter: prompt_tokens={ptok} — irrelevant docs injected")
 
     # A dsh session-title call: passthrough, so the prompt stays small.
     title = ask([{"role": "system",
