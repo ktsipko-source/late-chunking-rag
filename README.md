@@ -80,6 +80,9 @@ Point the Copilot llm-gateway at the proxy in VSCode `settings.json`:
 
 The proxy listens on `:8090` and forwards to the real server on `:8080`.
 
+Other machines on your network can use the proxy too — a remote VSCode,
+or a chat web UI such as dsh. See [REMOTE_CLIENT.md](REMOTE_CLIENT.md).
+
 ## How it works
 
 ```mermaid
@@ -133,6 +136,7 @@ RAG system prompt. Every key has a `_help` comment next to it.
 | `install_llama_server.sh` | Linux: fetch the latest llama.cpp server binary; `--build-cuda` builds a GPU server from source |
 | `run_model.sh` | Linux: start any GGUF with RAG-friendly defaults |
 | `NOTES.md` | Deep documentation of every subsystem |
+| `REMOTE_CLIENT.md` | Use the proxy from other machines on your network |
 
 The contents of `docs/`, `source_docs/`, and `vector_cache_*` stay out of git —
 they hold your private content. Both folders ship empty with the repo; each
@@ -142,7 +146,8 @@ contains a `.gitkeep` file that explains its role.
 
 The proxy binds to `0.0.0.0` by default so other devices on your LAN can use
 it. There is **no authentication**. Use it on a trusted network only, or set
-`PROXY_HOST = "127.0.0.1"` in `rag_proxy.py`.
+`PROXY_HOST = "127.0.0.1"` in `rag_proxy.py`. Remote-client setup and the
+full security rules are in [REMOTE_CLIENT.md](REMOTE_CLIENT.md).
 
 ## License
 
