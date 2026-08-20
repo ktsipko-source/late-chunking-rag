@@ -111,6 +111,13 @@ INTERNAL_CALLS = [
     ("Please reply with a title for the chat.", "Copilot chat-title"),
     ("Write a concise, short title for this.", "Copilot chat-title"),
     ("Summarize the conversation so far.", "Copilot summary"),
+    # dsh runtime-context snapshot: injected as a user message before the
+    # real question on every agent turn. Without this marker it leaks
+    # through the filter and burns ~5 s of retrieval on every agent call.
+    ("Current runtime context. This snapshot supersedes earlier "
+     "runtime-context snapshots.\n\nCurrent DSH file policy: "
+     "workspace-write.",
+     "dsh runtime-context"),
 ]
 for text, expected in INTERNAL_CALLS:
     got = _utility_kind(text)
@@ -136,6 +143,9 @@ REAL_QUESTIONS = [
     "Which command shows the compaction engine status of the flash?",
     "Can you summarize the port mirroring section of the guide?",
     "What is a good title for chapter 16?",
+    # Near-miss for the runtime-context marker: a real question that
+    # happens to mention "runtime context" must NOT be suppressed.
+    "How do I check the runtime context of the current session?",
 ]
 for q in REAL_QUESTIONS:
     got = _utility_kind(q)

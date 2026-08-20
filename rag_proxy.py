@@ -297,6 +297,12 @@ _UTILITY_MARKERS = (
     # compaction-basic appends this instruction as the final user message.
     ("generate the session title",    "dsh session-title"),
     ("acting as a compaction engine", "dsh compaction"),
+    # dsh runtime-context snapshot: injected as a user message before the
+    # real question on every agent turn. It is harness boilerplate, not a
+    # question — without this marker it leaks through the filter and burns
+    # ~5 s of retrieval on every single agent call.
+    ("current runtime context",       "dsh runtime-context"),
+    ("this snapshot supersedes earlier", "dsh runtime-context"),
 )
 
 

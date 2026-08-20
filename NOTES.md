@@ -176,7 +176,7 @@ only for a message that looks like a real question about the documents:
   question + same history now always makes the same inject/passthrough
   decision.
 
-`test_proxy_filter.py` (35 checks) covers the first three decisions,
+`test_proxy_filter.py` (37 checks) covers the first three decisions,
 including a live stage against the running proxy. Determinism is verified
 live: repeat one chatter message and watch the `[RAG] OFF` score stay
 identical.
