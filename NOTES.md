@@ -168,8 +168,10 @@ only for a message that looks like a real question about the documents:
   question + same history now always makes the same inject/passthrough
   decision.
 
-`test_proxy_filter.py` (33 checks) covers all three decisions, including a
-live stage against the running proxy.
+`test_proxy_filter.py` (35 checks) covers the first three decisions,
+including a live stage against the running proxy. Determinism is verified
+live: repeat one chatter message and watch the `[RAG] OFF` score stay
+identical.
 
 ---
 
@@ -782,9 +784,9 @@ can never break a query.
 | Use case | Best choice | Why |
 |----------|------------|-----|
 | Technical specs / precise Q&A | `run-DeepSeek-R1-14B.bat` | Reasoning traces ground answers; Q4_K_M quality |
-| General documents / summaries | `run-Qwen3.6-27B-MTP-optimized.bat` | 132 K context, no MTP overhead, Q3_K_S |
+| General documents / summaries (current default) | `run-Qwen3.8-27B-optimized.bat` | 80 K context, q4_0 KV, ~3× faster generation than Qwen3.6 (measured 2026-08-16) |
 | Fast iteration / broad Q&A | `run-Qwen3.6-35B-A3B-MTP-IQ2_M-nommproj.bat` | MoE: 35 B params but only 3 B active → fast |
-| Multimodal docs (PDFs with diagrams) | `run-Qwen3.6-27B-MTP-multimodal.bat` | mmproj enables vision + text RAG |
+| Multimodal docs (PDFs with diagrams) | `run-Qwen3.8-27B-multimodal.bat` | 48 K context + mmproj: vision + text RAG |
 | Russian-language documents | `run-Qwen3.6-35B-A3B-REAM-160-ru-agent-MXFP4-MTPLess.bat` | ru-agent fine-tune |
 | Coding / technical specs | `run-Qwopus3.6-27B-Coder-MTP-Q3_K_S.bat` | Coder fine-tune + mmproj |
 
@@ -960,7 +962,7 @@ The cache is shared, so the proxy (and rag_run.py) reuse it with no re-embedding
 
 ```
 Double-click ANY model launcher, e.g.:
-  C:\<your-folder>\run-Qwen3.6-27B-MTP-multimodal.bat
+  C:\<your-folder>\run-Qwen3.8-27B-optimized.bat
 
 Wait until you see in the console:
   llama server listening at http://127.0.0.1:8080
@@ -1157,12 +1159,12 @@ depends entirely on the running model:
 | Model | Strength |
 |-------|---------|
 | DeepSeek-R1-14B | Structured reasoning, precise citations, technical specs |
-| Qwen3.6-27B optimized | Fluent synthesis, strong instruction-following |
+| Qwen3.8-27B optimized (current default) | Fluent synthesis, strong instruction-following, ~3× faster than Qwen3.6 |
 | Qwen3.6-35B-A3B MoE | Fastest responses, broad Q&A |
 | Hermes-27B | Conversational tone, good summaries |
 | Ru-agent MXFP4 | Answers in Russian |
 | Qwopus Coder | Better code formatting, technical output |
-| Qwen3.6-27B multimodal | Required for `> image` command (mmproj) |
+| Qwen3.8-27B multimodal | Required for `> image` command (mmproj) |
 
 ### The server / client relationship
 
@@ -1383,6 +1385,11 @@ Even `top-k=30` stays under the limit. **This limit is almost never hit.**
 | KV cache q4_0 @ 65 K ctx (VRAM portion) | ~1.0 GB |
 | CUDA runtime + buffers | ~0.3 GB |
 | **Subtotal** | **~12.6 GB** |
+
+The table above is the Qwen3.6 breakdown. The current default,
+Qwen3.8-27B Q3_K_S, measures ~14.7 GB total at 80 K ctx text-only and
+~14.9 GB at 48 K ctx with vision (2026-08-16) — ~1.7 GB headroom, so the
+GPU reranker still fits alongside.
 
 ### When the terminal `rag_run.py` is also running
 
