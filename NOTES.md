@@ -133,6 +133,14 @@ change the advertised size. Keep
 `"github.copilot.llm-gateway.defaultMaxTokens": 262144` in settings.json in
 sync with it.
 
+The fit uses a pessimistic character-based token estimate (2.5 chars/token;
+it also counts tool-call arguments and the request's `tools` array — agent
+clients resend every tool schema on every call). If a request still
+overflows, the server rejects it with a structured 400 *before* generating
+anything; the proxy catches that, re-trims to the server's exact token
+count, and resends. The client never sees the error. (Added 2026-08-20
+after a long agent session hit `exceed_context_size` through the proxy.)
+
 > **No password.** On `0.0.0.0` anyone on the home LAN who reaches port 8090 can
 > query your `docs/` and model — fine on a trusted home network, not on shared/
 > public Wi‑Fi. The startup banner prints the exact `http://<LAN-IP>:8090/v1` to use.

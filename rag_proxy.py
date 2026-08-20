@@ -571,33 +571,55 @@ def _spoof_models(raw: bytes) -> bytes:
 def _msg_chars(m) -> int:
     c = m.get("content")
     if isinstance(c, str):
-        return len(c)
-    if isinstance(c, list):
-        return sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
-    return len(str(c or ""))
+        n = len(c)
+    elif isinstance(c, list):
+        n = sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
+    else:
+        n = len(str(c or ""))
+    # Agent traffic carries payload outside content: the tool-call arguments
+    # on assistant messages. Left uncounted, they made the estimate miss a
+    # long dsh agent session by ~25% and let an over-window request through.
+    tc = m.get("tool_calls")
+    if isinstance(tc, list):
+        n += sum(len(json.dumps(t)) for t in tc)
+    return n
 
 
 def _est_tokens(chars: int) -> int:
-    # ~3 chars/token is deliberately pessimistic for mixed English + code:
-    # overestimating keeps the request safely inside the real window.
-    return chars // 3 + 8
+    # ~2.5 chars/token is deliberately pessimistic: JSON-heavy agent traffic
+    # measures ~2.3 chars/token (2026-08-20 dsh session: 82.8K real vs 62.5K
+    # estimated at the old 3 chars/token), plain prose sits near 4.
+    # Overestimating only drops old turns a little early; underestimating
+    # hard-fails the whole request at the server.
+    return chars * 2 // 5 + 8
 
 
-def _fit_to_ctx(body):
+def _tools_tokens(body) -> int:
+    """Tokens spent on the request's tools array (agent clients resend every
+    tool schema on every call — easily thousands of tokens through the chat
+    template)."""
+    tools = body.get("tools")
+    return _est_tokens(len(json.dumps(tools))) if tools else 0
+
+
+def _fit_to_ctx(body, budget=None):
     """Make a chat request fit the REAL server window even though Copilot
     was told ADVERTISED_CTX. Two steps:
       1. If the prompt alone is too big, drop the OLDEST non-system messages
          (rolling window) — the system prompt, the RAG-injected final message
          and the most recent turns survive.
       2. Cap max_tokens to the space that is left, so llama-server never
-         rejects with 'request exceeds the available context size'."""
+         rejects with 'request exceeds the available context size'.
+    `budget` overrides the estimated-token budget — the overflow retry in
+    do_POST passes a smaller one computed from the server's exact count."""
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         return body
-    budget = _real_ctx() - CTX_MARGIN
+    if budget is None:
+        budget = _real_ctx() - CTX_MARGIN
 
     est = [_est_tokens(_msg_chars(m)) for m in messages]
-    total = sum(est)
+    total = sum(est) + _tools_tokens(body)
 
     if total + MIN_OUTPUT_TOKENS > budget:
         # Drop oldest first; never drop system messages or the last 2 turns.
@@ -629,7 +651,8 @@ def _fit_to_ctx(body):
                 messages[i] = {**m, "content":
                                c[:half] + "\n...[trimmed to fit context]...\n"
                                + c[-half:]}
-                total = sum(_est_tokens(_msg_chars(x)) for x in messages)
+                total = (sum(_est_tokens(_msg_chars(x)) for x in messages)
+                         + _tools_tokens(body))
                 print(f"[CTX] trimmed the middle of one oversized message")
 
     # Cap the answer budget to the space that is really left.
@@ -641,6 +664,25 @@ def _fit_to_ctx(body):
     body["max_tokens"] = fitted
     body.pop("max_completion_tokens", None)
     return body
+
+
+def _overflow_counts(err_bytes):
+    """Pull (n_prompt_tokens, n_ctx) out of llama-server's
+    exceed_context_size_error 400 body; (0, 0) when it is a different 400."""
+    try:
+        doc = json.loads(err_bytes)
+        d = doc.get("error", doc)
+        n_prompt = int(d.get("n_prompt_tokens", 0))
+        n_ctx = int(d.get("n_ctx", 0))
+        if n_prompt and n_ctx:
+            return n_prompt, n_ctx
+        m = re.search(r"\((\d+) tokens\) exceeds the available context size "
+                      r"\((\d+)", str(d.get("message", "")))
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 0, 0
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +746,43 @@ class Handler(BaseHTTPRequestHandler):
         except requests.RequestException as e:
             self.send_error(502, f"upstream unreachable: {e}")
             return
+
+        # Overflow net: llama-server rejects an over-window prompt with a
+        # structured 400 BEFORE generating anything (streamed or not), so a
+        # retry here is always safe. The char-based estimate can undercount
+        # an exotic payload; the server's own token count is exact — shrink
+        # the conversation to it and resend.
+        for _ in range(3):
+            if up.status_code != 400 or \
+                    not self.path.rstrip("/").endswith("/chat/completions"):
+                break
+            n_prompt, n_srv_ctx = _overflow_counts(up.content)
+            if not n_prompt:
+                break
+            try:
+                body = json.loads(raw)
+                est_total = (sum(_est_tokens(_msg_chars(m))
+                                 for m in body.get("messages", []))
+                             + _tools_tokens(body))
+                # Scale the estimated budget by the measured estimator error
+                # so one retry is normally enough.
+                scale = est_total / max(n_prompt, 1)
+                budget = max(int((n_srv_ctx - CTX_MARGIN - MIN_OUTPUT_TOKENS)
+                                 * scale), 2048)
+                print(f"[CTX] server counted {n_prompt} > {n_srv_ctx} tokens "
+                      f"— re-trimming to estimated budget {budget}, retrying")
+                body = _fit_to_ctx(body, budget=budget)
+                raw = json.dumps(body).encode("utf-8")
+                up = requests.post(url, data=raw, headers=headers,
+                                   stream=stream,
+                                   timeout=(10, config.llm_timeout_s))
+            except requests.RequestException as e:
+                self.send_error(502, f"upstream unreachable: {e}")
+                return
+            except Exception as e:
+                print(f"[CTX] overflow retry failed ({e}); forwarding the "
+                      f"server error")
+                break
 
         if stream:
             # No Content-Length on a stream, so the client must detect the end
