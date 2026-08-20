@@ -1880,10 +1880,15 @@ class LateChunkingRAGPipeline:
             False if (self.config.no_think and self._model_understands_no_think())
             else None
         )
+        # Greedy (temperature 0): the same question + history must always
+        # produce the same queries. Sampled rewrites made downstream scores —
+        # and the proxy's injection gate — flip between identical requests.
+        # Variant diversity comes from the prompt asking for different
+        # phrasings within one completion, not from sampling noise.
         raw = self.llm_client.generate(
             prompt,
             max_tokens=160,
-            temperature=0.3,
+            temperature=0.0,
             system_prompt=self._EXPAND_SYSTEM,
             enable_thinking=enable_thinking,
         )
@@ -2015,8 +2020,12 @@ class LateChunkingRAGPipeline:
             f"synonyms, the likely official/technical term, and a related "
             f"command or setting name. One per line."
         )
+        # Greedy for the same reason as _expand_queries: retry fires on every
+        # weak-scoring request (chatter included), so sampled retry terms made
+        # the final scores nondeterministic. The prompt itself demands three
+        # DIFFERENT phrasings, which greedy decoding still delivers.
         raw = self.llm_client.generate(
-            prompt, max_tokens=120, temperature=0.5,
+            prompt, max_tokens=120, temperature=0.0,
             system_prompt=self._RETRY_SYSTEM,
             enable_thinking=(False if (self.config.no_think
                              and self._model_understands_no_think()) else None),

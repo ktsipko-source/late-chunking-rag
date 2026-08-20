@@ -160,6 +160,13 @@ only for a message that looks like a real question about the documents:
   scores) and is active only when reranking is on. The line is deliberately
   low: a false inject only costs tokens, a false block silently produces an
   uncited answer.
+- **The gate is deterministic.** The query-rewrite and retry-rewrite LLM
+  calls decode greedily (temperature 0). With sampled rewrites the same
+  request produced different search queries, different rerank scores, and a
+  gate that flipped between identical inputs (observed 2026-08-20: three
+  identical "Continue" requests scored -8.9, -6.2, and above -4). Same
+  question + same history now always makes the same inject/passthrough
+  decision.
 
 `test_proxy_filter.py` (33 checks) covers all three decisions, including a
 live stage against the running proxy.
