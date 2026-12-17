@@ -1457,6 +1457,8 @@ class DocumentLoader:
       .pdf          pypdf           (pip install pypdf)
       .html / .htm  beautifulsoup4  (pip install beautifulsoup4 lxml)
       .docx         python-docx     (pip install python-docx)   [optional]
+      .pptx         python-pptx     (pip install python-pptx)   [optional]
+      .xlsx         openpyxl        (pip install openpyxl)      [optional]
       .md / .txt / .rst / .py / .json / .csv   built-in
 
     Image files (.jpg .jpeg .png .webp .bmp .tiff):
@@ -1470,6 +1472,7 @@ class DocumentLoader:
         ".pdf", ".html", ".htm",
         ".md", ".txt", ".rst",
         ".py", ".json", ".csv", ".docx",
+        ".pptx", ".xlsx",
         # Images - embedded via OCR text extraction
         ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff",
     }
@@ -1495,6 +1498,10 @@ class DocumentLoader:
                 return cls._load_html(path)
             elif ext == ".docx":
                 return cls._load_docx(path)
+            elif ext == ".pptx":
+                return cls._load_pptx(path)
+            elif ext == ".xlsx":
+                return cls._load_xlsx(path)
             elif ext in cls.IMAGE_EXTENSIONS:
                 return cls._load_image_ocr(path)
             else:
@@ -1513,6 +1520,15 @@ class DocumentLoader:
                 "pypdf is required to read PDF files.  "
                 "Run:  pip install pypdf"
             )
+        # pypdf >= 6 caps a single decompressed stream at 75 MB as a zip-bomb
+        # guard; large legitimate manuals exceed it. Raise the cap (0 = off).
+        try:
+            import pypdf.filters
+            if getattr(pypdf.filters, "ZLIB_MAX_OUTPUT_LENGTH", 0):
+                pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH = max(
+                    500_000_000, pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH)
+        except Exception:
+            pass
         reader = pypdf.PdfReader(str(path))
         pages: list[str] = []
         for i, page in enumerate(reader.pages):
@@ -1551,9 +1567,99 @@ class DocumentLoader:
                 "Run:  pip install python-docx"
             )
         doc = docx.Document(str(path))
-        return "\n\n".join(
-            p.text for p in doc.paragraphs if p.text.strip()
-        )
+
+        def table_text(table) -> str:
+            rows = []
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells]
+                if any(cells):
+                    rows.append(" | ".join(cells))
+            return "\n".join(rows)
+
+        # Walk paragraphs AND tables in document order — test plans and specs
+        # keep most of their substance in tables.
+        blocks: list[str] = []
+        try:
+            import docx.table
+            import docx.text.paragraph
+            for item in doc.iter_inner_content():
+                if isinstance(item, docx.text.paragraph.Paragraph):
+                    if item.text.strip():
+                        blocks.append(item.text)
+                elif isinstance(item, docx.table.Table):
+                    t = table_text(item)
+                    if t:
+                        blocks.append(t)
+        except AttributeError:   # python-docx < 1.1: no iter_inner_content
+            blocks = [p.text for p in doc.paragraphs if p.text.strip()]
+            blocks += [t for t in (table_text(tb) for tb in doc.tables) if t]
+        return "\n\n".join(blocks)
+
+    @staticmethod
+    def _load_pptx(path: Path) -> str:
+        try:
+            from pptx import Presentation
+        except ImportError:
+            raise ImportError(
+                "python-pptx is required to read .pptx files.  "
+                "Run:  pip install python-pptx"
+            )
+        prs = Presentation(str(path))
+        slides: list[str] = []
+        for i, slide in enumerate(prs.slides, 1):
+            parts: list[str] = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    txt = shape.text_frame.text.strip()
+                    if txt:
+                        parts.append(txt)
+                if getattr(shape, "has_table", False) and shape.has_table:
+                    rows = []
+                    for row in shape.table.rows:
+                        cells = [c.text.strip() for c in row.cells]
+                        if any(cells):
+                            rows.append(" | ".join(cells))
+                    if rows:
+                        parts.append("\n".join(rows))
+            notes = getattr(slide, "notes_slide", None) \
+                if slide.has_notes_slide else None
+            if notes and notes.notes_text_frame:
+                txt = notes.notes_text_frame.text.strip()
+                if txt:
+                    parts.append(f"[Notes] {txt}")
+            if parts:
+                # [Page N] markers so split parts get page-ranged file names,
+                # exactly like the PDF loader.
+                slides.append(f"[Page {i}]\n" + "\n".join(parts))
+        if not slides:
+            warnings.warn(f"[DocumentLoader] PPTX had no extractable text: {path.name}")
+        return "\n\n".join(slides)
+
+    @staticmethod
+    def _load_xlsx(path: Path) -> str:
+        try:
+            import openpyxl
+        except ImportError:
+            raise ImportError(
+                "openpyxl is required to read .xlsx files.  "
+                "Run:  pip install openpyxl"
+            )
+        # data_only=True returns cached formula RESULTS (None when the file
+        # was saved without them), read_only streams big sheets cheaply.
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        sheets: list[str] = []
+        for ws in wb.worksheets:
+            rows: list[str] = []
+            for row in ws.iter_rows(values_only=True):
+                cells = ["" if v is None else str(v).strip() for v in row]
+                if any(cells):
+                    rows.append(" | ".join(cells).rstrip(" |"))
+            if rows:
+                sheets.append(f"[Sheet: {ws.title}]\n" + "\n".join(rows))
+        wb.close()
+        if not sheets:
+            warnings.warn(f"[DocumentLoader] XLSX had no extractable text: {path.name}")
+        return "\n\n".join(sheets)
 
     @staticmethod
     def _load_image_ocr(path: Path) -> str:

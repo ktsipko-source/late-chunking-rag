@@ -17,8 +17,11 @@ tqdm
 
 # Document loaders
 pypdf                  # PDF text extraction
+cryptography>=3.1      # lets pypdf read AES-encrypted PDFs (vendor docs)
 beautifulsoup4         # HTML parsing
 lxml                   # HTML parser backend for bs4
 python-docx            # .docx support (optional)
+python-pptx            # .pptx support (optional)
+openpyxl               # .xlsx support (optional)
 Pillow                 # image handling (required for image OCR + multimodal)
 pytesseract            # OCR for images (optional – also needs Tesseract binary)

@@ -151,7 +151,10 @@ def _first_hit_rank(hits, expected_sources: list[str]) -> int:
     """1-based rank of the first retrieved chunk whose source matches any
     expected entry; 0 = no hit in the retrieved list."""
     for rank, h in enumerate(hits, start=1):
-        src = h.source_doc or ""
+        # Match against the full path when available: part file names alone
+        # ("part_03_p0021-0040.md") repeat across documents, so a multi-document
+        # corpus needs the document folder name to disambiguate.
+        src = h.source_path or h.source_doc or ""
         if any(_source_matches(src, e) for e in expected_sources):
             return rank
     return 0
