@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAG Proxy — Full Request Lifecycle</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: #111820;
+    --border: #1e2a3a;
+    --text: #e8edf4;
+    --muted: #7a8a9e;
+    --c1: #4da8ff;  /* ingress - blue */
+    --c2: #34d399;  /* retrieval - green */
+    --c3: #f59e0b;  /* injection - amber */
+    --c4: #a78bfa;  /* egress - purple */
+    --mono: "Cascadia Code","JetBrains Mono",Consolas,monospace;
+    --sans: "Segoe UI",system-ui,-apple-system,sans-serif;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.5;padding:28px 20px 48px}
+  .page{max-width:1140px;margin:0 auto}
+
+  header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;padding-bottom:16px;margin-bottom:22px;border-bottom:1px solid var(--border)}
+  header h1{font-size:24px;font-weight:700}
+  header .sub{color:var(--muted);font-size:13px}
+
+  /* ===== SVG diagram ===== */
+  .diagram-wrap{margin-bottom:28px;overflow-x:auto}
+  .diagram-wrap svg{display:block;width:100%;min-width:900px;height:auto}
+
+  /* ===== legend ===== */
+  .legend{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:24px;padding:10px 16px;background:var(--panel);border:1px solid var(--border);border-radius:8px}
+  .legend .item{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+  .legend .swatch{width:14px;height:14px;border-radius:4px}
+
+  /* ===== detail cards ===== */
+  .cards{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:24px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden;page-break-inside:avoid}
+  .card .head{display:flex;align-items:center;gap:10px;padding:11px 16px;background:rgba(255,255,255,0.03);border-bottom:1px solid var(--border)}
+  .card .head .dot{width:10px;height:10px;border-radius:50%}
+  .card .head h2{font-size:15px;font-weight:700}
+  .card .head .tag{margin-left:auto;font-size:11px;color:var(--muted);font-family:var(--mono)}
+  .card .body{padding:12px 16px 14px}
+
+  .flow{list-style:none;display:flex;flex-direction:column;gap:6px}
+  .flow li{display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:start;padding:7px 10px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:7px}
+  .flow li .idx{font-family:var(--mono);font-size:11px;font-weight:700;padding-top:1px}
+  .flow li .fn{font-family:var(--mono);font-size:12.5px;font-weight:600}
+  .flow li .desc{font-size:12px;color:var(--muted);margin-top:1px}
+  .flow li .desc code{font-family:var(--mono);font-size:11.5px;color:var(--c1);background:rgba(77,168,255,0.1);padding:1px 4px;border-radius:3px}
+  .flow li .desc .pass{color:#f85149;font-weight:600}
+  .flow li .desc .keep{color:#34d399;font-weight:600}
+
+  .card.c1 .head .dot{background:var(--c1)} .card.c1 .flow .idx{color:var(--c1)}
+  .card.c2 .head .dot{background:var(--c2)} .card.c2 .flow .idx{color:var(--c2)}
+  .card.c3 .head .dot{background:var(--c3)} .card.c3 .flow .idx{color:var(--c3)}
+  .card.c4 .head .dot{background:var(--c4)} .card.c4 .flow .idx{color:var(--c4)}
+
+  /* ===== callout ===== */
+  .callout{background:rgba(77,168,255,0.06);border:1px solid rgba(77,168,255,0.3);border-left:4px solid var(--c1);border-radius:10px;padding:14px 18px;margin-bottom:20px;page-break-inside:avoid}
+  .callout h2{font-size:14px;font-weight:700;color:var(--c1);margin-bottom:8px}
+  .callout ul{list-style:none;display:grid;grid-template-columns:1fr 1fr;gap:6px 20px}
+  .callout li{font-size:12.5px;padding-left:16px;position:relative}
+  .callout li::before{content:"•";position:absolute;left:2px;color:var(--c1);font-weight:700}
+  .callout li b{color:var(--c1);font-weight:600}
+
+  footer{margin-top:24px;padding-top:12px;border-top:1px solid var(--border);color:var(--muted);font-size:11.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+
+  /* ===== print (A3 landscape, single page) ===== */
+  @media print{
+    @page{size:A3 landscape;margin:6mm 8mm}
+    html,body{background:#fff;color:#111;font-size:9px;line-height:1.3}
+    :root{--bg:#fff;--panel:#fff;--border:#c8d0da;--text:#1a2230;--muted:#5a6675;--c1:#1a56b0;--c2:#1a7f37;--c3:#9a6700;--c4:#6e40c9}
+    .page{max-width:100%;padding:0}
+    header{padding-bottom:5px;margin-bottom:6px}
+    header h1{font-size:16px}
+    header .sub{font-size:9px}
+    .diagram-wrap{margin-bottom:4px;break-inside:avoid;page-break-inside:avoid}
+    .diagram-wrap svg{width:90%;min-width:0;height:auto;max-height:145mm}
+    .legend{margin-bottom:3px;padding:3px 6px;font-size:8px}
+    .legend .item{font-size:8px;gap:4px}
+    .legend .swatch{width:10px;height:10px}
+    .cards{grid-template-columns:1fr 1fr;gap:3px;margin-bottom:3px}
+    .card{break-inside:avoid;page-break-inside:avoid}
+    .card .head{padding:2px 5px}
+    .card .head h2{font-size:9.5px}
+    .card .head .tag{font-size:7px}
+    .card .body{padding:2px 5px 3px}
+    .flow{gap:2px}
+    .flow li{padding:2px 3px;font-size:7.5px}
+    .flow li .idx{font-size:7px}
+    .flow li .fn{font-size:8px}
+    .flow li .desc{font-size:7px;margin-top:0}
+    .callout{padding:3px 8px;margin-bottom:3px;break-inside:avoid;page-break-inside:avoid}
+    .callout h2{font-size:9.5px;margin-bottom:2px}
+    .callout ul{grid-template-columns:1fr 1fr;gap:2px 8px}
+    .callout li{font-size:7.5px;padding-left:10px}
+    footer{margin-top:3px;padding-top:2px;font-size:7.5px}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header>
+  <h1>RAG Proxy — Full Request Lifecycle</h1>
+  <span class="sub">proxy :8090 → llama-server :8080 · late-chunking RAG · hybrid retrieval</span>
+</header>
+
+<!-- ==================== SVG DIAGRAM ==================== -->
+<div class="diagram-wrap">
+<svg viewBox="0 0 1200 620" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI,system-ui,sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 Z" fill="#7a8a9e"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 Z" fill="#f85149"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 Z" fill="#34d399"/>
+    </marker>
+    <filter id="glow1"><feDropShadow dx="0" dy="0" stdDeviation="4" flood-color="#4da8ff" flood-opacity="0.35"/></filter>
+    <filter id="glow2"><feDropShadow dx="0" dy="0" stdDeviation="4" flood-color="#34d399" flood-opacity="0.35"/></filter>
+    <filter id="glow3"><feDropShadow dx="0" dy="0" stdDeviation="4" flood-color="#f59e0b" flood-opacity="0.35"/></filter>
+    <filter id="glow4"><feDropShadow dx="0" dy="0" stdDeviation="4" flood-color="#a78bfa" flood-opacity="0.35"/></filter>
+  </defs>
+
+  <!-- background -->
+  <rect width="1200" height="620" fill="#0a0e14"/>
+
+  <!-- ===== TITLE ===== -->
+  <text x="600" y="28" text-anchor="middle" font-size="18" font-weight="700" fill="#e8edf4">Request Lifecycle</text>
+  <text x="600" y="46" text-anchor="middle" font-size="11" fill="#7a8a9e">client → proxy :8090 → llama-server :8080</text>
+
+  <!-- ===== STAGE BANNERS ===== -->
+  <rect x="20" y="52" width="1160" height="24" rx="6" fill="rgba(77,168,255,0.12)" stroke="#4da8ff" stroke-width="1"/>
+  <text x="36" y="68" font-size="12" font-weight="700" fill="#4da8ff">① INGRESS FILTER</text>
+  <text x="1164" y="68" text-anchor="end" font-size="10" fill="#7a8a9e">POST /chat/completions</text>
+
+  <rect x="20" y="228" width="1160" height="24" rx="6" fill="rgba(52,211,153,0.12)" stroke="#34d399" stroke-width="1"/>
+  <text x="36" y="244" font-size="12" font-weight="700" fill="#34d399">② RETRIEVAL</text>
+  <text x="1164" y="244" text-anchor="end" font-size="10" fill="#7a8a9e">bge-m3 · cross-encoder · RRF</text>
+
+  <rect x="20" y="408" width="1160" height="24" rx="6" fill="rgba(245,158,11,0.12)" stroke="#f59e0b" stroke-width="1"/>
+  <text x="36" y="424" font-size="12" font-weight="700" fill="#f59e0b">③ CONTEXT INJECTION</text>
+  <text x="1164" y="424" text-anchor="end" font-size="10" fill="#7a8a9e">preamble + citations</text>
+
+  <rect x="20" y="548" width="1160" height="24" rx="6" fill="rgba(167,139,250,0.12)" stroke="#a78bfa" stroke-width="1"/>
+  <text x="36" y="564" font-size="12" font-weight="700" fill="#a78bfa">④ EGRESS</text>
+  <text x="1164" y="564" text-anchor="end" font-size="10" fill="#7a8a9e">llama-server :8080</text>
+
+  <!-- ===== STAGE 1: INGRESS (y: 76-228) ===== -->
+  <!-- Client -->
+  <rect x="30" y="84" width="130" height="52" rx="10" fill="#111820" stroke="#4da8ff" stroke-width="1.5" filter="url(#glow1)"/>
+  <text x="95" y="105" text-anchor="middle" font-size="12" font-weight="700" fill="#4da8ff">Client</text>
+  <text x="95" y="122" text-anchor="middle" font-size="10" fill="#7a8a9e">POST /chat</text>
+
+  <line x1="160" y1="110" x2="200" y2="110" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- no_think gate: applied in _inject_rag BEFORE the filters, on EVERY request -->
+  <rect x="166" y="118" width="100" height="30" rx="6" fill="#111820" stroke="#a78bfa" stroke-width="1.2"/>
+  <text x="216" y="131" text-anchor="middle" font-size="9.5" font-weight="700" fill="#a78bfa">no_think gate</text>
+  <text x="216" y="142" text-anchor="middle" font-size="8" fill="#7a8a9e">every request</text>
+
+  <!-- Last user msg? -->
+  <polygon points="280,110 200,84 200,136" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="240" y="106" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">Last user</text>
+  <text x="240" y="120" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">message?</text>
+
+  <!-- PT1: no user text → funnel -->
+  <line x1="280" y1="84" x2="280" y2="56" stroke="#f85149" stroke-width="1.5" marker-end="url(#arr-red)"/>
+  <text x="288" y="70" font-size="9" fill="#f85149" font-weight="600">no user text</text>
+
+  <!-- yes → utility -->
+  <line x1="280" y1="136" x2="280" y2="154" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="288" y="148" font-size="9" fill="#34d399">yes</text>
+
+  <!-- _utility_kind -->
+  <rect x="220" y="154" width="130" height="44" rx="8" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="285" y="172" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">_utility_kind</text>
+  <text x="285" y="188" text-anchor="middle" font-size="9.5" fill="#7a8a9e">marker match?</text>
+
+  <!-- PT2: match → funnel -->
+  <line x1="350" y1="176" x2="400" y2="176" stroke="#f85149" stroke-width="1.5" marker-end="url(#arr-red)"/>
+  <text x="370" y="168" font-size="9" fill="#f85149" font-weight="600">match</text>
+
+  <!-- no → clean query -->
+  <line x1="280" y1="198" x2="280" y2="216" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="288" y="210" font-size="9" fill="#34d399">no</text>
+
+  <!-- _clean_query -->
+  <rect x="220" y="216" width="130" height="44" rx="8" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="285" y="234" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">_clean_query</text>
+  <text x="285" y="250" text-anchor="middle" font-size="9.5" fill="#7a8a9e">strip wrappers</text>
+
+  <line x1="350" y1="238" x2="410" y2="238" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- _refresh_docs -->
+  <rect x="410" y="216" width="130" height="44" rx="8" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="475" y="234" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">_refresh_docs</text>
+  <text x="475" y="250" text-anchor="middle" font-size="9.5" fill="#7a8a9e">mtime re-ingest</text>
+
+  <line x1="540" y1="238" x2="600" y2="238" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Store empty? -->
+  <polygon points="680,238 600,214 600,262" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="640" y="234" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">Store</text>
+  <text x="640" y="248" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">empty?</text>
+
+  <!-- PT3: yes → funnel -->
+  <line x1="680" y1="214" x2="680" y2="186" stroke="#f85149" stroke-width="1.5" marker-end="url(#arr-red)"/>
+  <text x="688" y="200" font-size="9" fill="#f85149" font-weight="600">yes</text>
+
+  <!-- no → history -->
+  <line x1="640" y1="262" x2="640" y2="280" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="648" y="274" font-size="9" fill="#34d399">no</text>
+
+  <!-- _history_for -->
+  <rect x="575" y="280" width="130" height="44" rx="8" fill="#111820" stroke="#4da8ff" stroke-width="1.5"/>
+  <text x="640" y="298" text-anchor="middle" font-size="11" font-weight="600" fill="#e8edf4">_history_for</text>
+  <text x="640" y="314" text-anchor="middle" font-size="9.5" fill="#7a8a9e">6 turns · 300ch cap</text>
+
+  <!-- ===== STAGE 2: RETRIEVAL (y: 252-408) ===== -->
+  <!-- ingress → retrieval connector -->
+  <path d="M 640,324 L 640,336 L 100,336 L 100,346" fill="none" stroke="#7a8a9e" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- _expand_queries -->
+  <rect x="30" y="346" width="150" height="52" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5" filter="url(#glow2)"/>
+  <text x="105" y="366" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">_expand_queries</text>
+  <text x="105" y="382" text-anchor="middle" font-size="9.5" fill="#7a8a9e">1 LLM call → variants</text>
+
+  <line x1="180" y1="372" x2="230" y2="372" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- embed_query -->
+  <rect x="230" y="346" width="150" height="52" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="305" y="366" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">embed_query</text>
+  <text x="305" y="382" text-anchor="middle" font-size="9.5" fill="#7a8a9e">bge-m3 · mean-pool</text>
+
+  <line x1="380" y1="372" x2="430" y2="372" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- store.search -->
+  <rect x="430" y="346" width="150" height="52" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="505" y="366" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">store.search</text>
+  <text x="505" y="382" text-anchor="middle" font-size="9.5" fill="#7a8a9e">dense + BM25 → RRF</text>
+
+  <line x1="580" y1="372" x2="630" y2="372" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Cross-encoder -->
+  <rect x="630" y="346" width="150" height="52" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="705" y="366" text-anchor="middle" font-size="11.5" font-weight="700" fill="#34d399">Cross-encoder</text>
+  <text x="705" y="382" text-anchor="middle" font-size="9.5" fill="#7a8a9e">CPU (fp32) · batch 16</text>
+
+  <line x1="780" y1="372" x2="830" y2="372" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- retry decision -->
+  <polygon points="910,372 830,346 830,398" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="870" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#e8edf4">top_score</text>
+  <text x="870" y="382" text-anchor="middle" font-size="10.5" font-weight="600" fill="#e8edf4">&lt; min?</text>
+
+  <!-- yes → agentic retry -->
+  <line x1="910" y1="372" x2="960" y2="372" stroke="#34d399" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="930" y="364" font-size="9" fill="#34d399" font-weight="600">yes</text>
+
+  <!-- Agentic Retry -->
+  <rect x="960" y="346" width="150" height="52" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5" stroke-dasharray="5,3"/>
+  <text x="1035" y="366" text-anchor="middle" font-size="11" font-weight="700" fill="#34d399">Agentic Retry</text>
+  <text x="1035" y="382" text-anchor="middle" font-size="9.5" fill="#7a8a9e">1-shot · 3 phrasings</text>
+
+  <!-- retry loop back -->
+  <path d="M 1035,398 L 1035,412 L 505,412 L 505,398" fill="none" stroke="#34d399" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arr-green)"/>
+  <text x="770" y="408" text-anchor="middle" font-size="9" fill="#34d399">re-search → keep better set</text>
+
+  <!-- no → worth_injecting -->
+  <line x1="870" y1="398" x2="870" y2="420" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="878" y="412" font-size="9" fill="#34d399">no</text>
+
+  <!-- _worth_injecting -->
+  <polygon points="940,440 800,440 870,412" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="870" y="436" text-anchor="middle" font-size="10.5" font-weight="600" fill="#e8edf4">score ≥ -4.0?</text>
+
+  <!-- PT4: no → funnel -->
+  <line x1="800" y1="440" x2="740" y2="440" stroke="#f85149" stroke-width="1.5" marker-end="url(#arr-red)"/>
+  <text x="765" y="432" font-size="9" fill="#f85149" font-weight="600">no</text>
+
+  <!-- yes → neighbors -->
+  <line x1="940" y1="440" x2="1000" y2="440" stroke="#34d399" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="965" y="432" font-size="9" fill="#34d399" font-weight="600">yes</text>
+
+  <!-- Neighbors -->
+  <rect x="1000" y="416" width="150" height="48" rx="10" fill="#111820" stroke="#34d399" stroke-width="1.5"/>
+  <text x="1075" y="436" text-anchor="middle" font-size="11" font-weight="700" fill="#34d399">Neighbors</text>
+  <text x="1075" y="452" text-anchor="middle" font-size="9.5" fill="#7a8a9e">±1 same-doc chunks</text>
+
+  <!-- ===== STAGE 3: INJECTION (y: 474-578) ===== -->
+  <!-- retrieval → injection connector -->
+  <path d="M 1075,508 L 1075,530 L 140,530 L 140,540" fill="none" stroke="#7a8a9e" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- Build Preamble -->
+  <rect x="30" y="540" width="220" height="56" rx="10" fill="#111820" stroke="#f59e0b" stroke-width="1.5" filter="url(#glow3)"/>
+  <text x="140" y="562" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f59e0b">Build Preamble</text>
+  <text x="140" y="578" text-anchor="middle" font-size="9.5" fill="#7a8a9e">sources + citations + grounding</text>
+
+  <line x1="250" y1="568" x2="320" y2="568" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Prepend -->
+  <rect x="320" y="540" width="240" height="56" rx="10" fill="#111820" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="440" y="562" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f59e0b">Prepend to Message</text>
+  <text x="440" y="578" text-anchor="middle" font-size="9.5" fill="#7a8a9e">[Source: doc, p.N] + ### Question</text>
+
+  <!-- ===== STAGE 4: EGRESS (y: 604-680) ===== -->
+  <!-- injection → egress connector (into _fit_to_ctx) -->
+  <path d="M 440,596 L 440,610 L 300,610 L 300,620" fill="none" stroke="#7a8a9e" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- _fit_to_ctx (first egress step; no_think gate moved to ingress) -->
+  <rect x="220" y="620" width="160" height="56" rx="10" fill="#111820" stroke="#a78bfa" stroke-width="1.5" filter="url(#glow4)"/>
+  <text x="300" y="642" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a78bfa">_fit_to_ctx</text>
+  <text x="300" y="658" text-anchor="middle" font-size="9.5" fill="#7a8a9e">2.5 ch/tok · drop oldest</text>
+
+  <line x1="380" y1="648" x2="430" y2="648" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Forward -->
+  <rect x="430" y="620" width="160" height="56" rx="10" fill="#111820" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="510" y="642" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a78bfa">Forward</text>
+  <text x="510" y="658" text-anchor="middle" font-size="9.5" fill="#7a8a9e">llama-server :8080</text>
+
+  <line x1="590" y1="648" x2="640" y2="648" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Overflow Retry -->
+  <rect x="640" y="620" width="160" height="56" rx="10" fill="#111820" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,3"/>
+  <text x="720" y="642" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a78bfa">Overflow Retry</text>
+  <text x="720" y="658" text-anchor="middle" font-size="9.5" fill="#7a8a9e">400 → re-trim · 3×</text>
+
+  <!-- overflow loop back -->
+  <path d="M 720,676 L 720,672 L 300,672 L 300,676" fill="none" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arr)"/>
+  <text x="510" y="670" text-anchor="middle" font-size="9" fill="#a78bfa">re-trim → retry</text>
+
+  <line x1="800" y1="648" x2="850" y2="648" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Stream -->
+  <rect x="850" y="620" width="140" height="56" rx="10" fill="#111820" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="920" y="642" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a78bfa">Stream</text>
+  <text x="920" y="658" text-anchor="middle" font-size="9.5" fill="#7a8a9e">SSE · flush · close</text>
+
+  <line x1="990" y1="648" x2="1040" y2="648" stroke="#7a8a9e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Log -->
+  <rect x="1040" y="620" width="140" height="56" rx="10" fill="#111820" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="1110" y="642" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a78bfa">Log</text>
+  <text x="1110" y="658" text-anchor="middle" font-size="9.5" fill="#7a8a9e">retrieval_log.jsonl</text>
+
+  <!-- ===== PASSTHROUGH FUNNEL (right side) ===== -->
+  <!-- Single funnel: all 4 passthrough routes converge here -->
+  <rect x="1130" y="82" width="40" height="548" rx="8" fill="rgba(248,81,73,0.08)" stroke="#f85149" stroke-width="1.5" stroke-dasharray="6,4"/>
+  <text x="1150" y="360" text-anchor="middle" font-size="11" font-weight="700" fill="#f85149" transform="rotate(90,1150,360)">PASSTHROUGH → EGRESS</text>
+
+  <!-- PT1: no user text -->
+  <path d="M 280,62 L 1150,62 L 1150,120" fill="none" stroke="#f85149" stroke-width="1.2" stroke-dasharray="6,4" marker-end="url(#arr-red)"/>
+
+  <!-- PT2: utility match -->
+  <path d="M 400,192 L 1150,192" fill="none" stroke="#f85149" stroke-width="1.2" stroke-dasharray="6,4" marker-end="url(#arr-red)"/>
+
+  <!-- PT3: store empty -->
+  <path d="M 680,200 L 1150,200" fill="none" stroke="#f85149" stroke-width="1.2" stroke-dasharray="6,4" marker-end="url(#arr-red)"/>
+
+  <!-- PT4: gate fail -->
+  <path d="M 740,480 L 1150,480" fill="none" stroke="#f85149" stroke-width="1.2" stroke-dasharray="6,4" marker-end="url(#arr-red)"/>
+
+  <!-- Funnel → _fit_to_ctx (runs on EVERY request, RAG or passthrough) -->
+  <path d="M 1150,630 L 1150,648 L 380,648" fill="none" stroke="#f85149" stroke-width="1.2" stroke-dasharray="6,4" marker-end="url(#arr-red)"/>
+  <text x="760" y="642" text-anchor="middle" font-size="9" fill="#f85149">_fit_to_ctx runs on every request (RAG and passthrough)</text>
+
+</svg>
+</div>
+
+<!-- ===== LEGEND ===== -->
+<div class="legend">
+  <div class="item"><div class="swatch" style="background:var(--c1)"></div>Ingress Filter</div>
+  <div class="item"><div class="swatch" style="background:var(--c2)"></div>Retrieval</div>
+  <div class="item"><div class="swatch" style="background:var(--c3)"></div>Context Injection</div>
+  <div class="item"><div class="swatch" style="background:var(--c4)"></div>Egress</div>
+  <div class="item"><div class="swatch" style="background:#f85149"></div>Passthrough (skip RAG)</div>
+  <div class="item"><div class="swatch" style="background:transparent;border:1.5px dashed var(--c2)"></div>Retry loop</div>
+</div>
+
+<!-- ===== DETAIL CARDS ===== -->
+<div class="cards">
+  <div class="card c1">
+    <div class="head"><span class="dot"></span><h2>① Ingress Filter</h2><span class="tag">:8090</span></div>
+    <div class="body">
+      <ul class="flow">
+        <li><span class="idx">1</span><div><div class="fn">Client POST /chat/completions</div><div class="desc">Arrives at proxy <code>:8090</code></div></div></li>
+        <li><span class="idx">2</span><div><div class="fn">no_think gate</div><div class="desc"><code>enable_thinking=false</code> for Qwen3/Qwopus — applied to EVERY request (incl. passthrough) so short-budget calls can't burn it thinking</div></div></li>
+        <li><span class="idx">3</span><div><div class="fn">Last user message?</div><div class="desc">No user text → <span class="pass">passthrough</span></div></div></li>
+        <li><span class="idx">4</span><div><div class="fn">_utility_kind marker</div><div class="desc">Copilot title / dsh compaction / runtime-context → <span class="pass">passthrough</span></div></div></li>
+        <li><span class="idx">5</span><div><div class="fn">_clean_query</div><div class="desc">Strip wrappers, attachments, open-file dumps</div></div></li>
+        <li><span class="idx">6</span><div><div class="fn">_refresh_docs</div><div class="desc">Mtime-aware re-ingest of changed files</div></div></li>
+        <li><span class="idx">7</span><div><div class="fn">Store empty?</div><div class="desc">Yes → <span class="pass">passthrough</span></div></div></li>
+        <li><span class="idx">8</span><div><div class="fn">_history_for</div><div class="desc">Last 6 turns, wrappers stripped, 300-char cap</div></div></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="card c2">
+    <div class="head"><span class="dot"></span><h2>② Retrieval</h2><span class="tag">bge-m3 · RRF</span></div>
+    <div class="body">
+      <ul class="flow">
+        <li><span class="idx">1</span><div><div class="fn">_expand_queries</div><div class="desc">ONE LLM call → standalone rewrite + N variants (original appended as safety net if absent)</div></div></li>
+        <li><span class="idx">2</span><div><div class="fn">embed_query</div><div class="desc">bge-m3 forward pass, mean-pool content tokens</div></div></li>
+        <li><span class="idx">3</span><div><div class="fn">store.search</div><div class="desc">Dense cosine + BM25 lexical → <code>RRF</code> fuse</div></div></li>
+        <li><span class="idx">4</span><div><div class="fn">Cross-encoder rerank</div><div class="desc">Query+chunk → relevance logit (CPU fp32, batch 16 — <code>rerank_device: cpu</code>; GPU/fp16 only when set to auto/cuda)</div></div></li>
+        <li><span class="idx">5</span><div><div class="fn">Agentic retry (one-shot)</div><div class="desc"><code>top_score &lt; retry_min_score</code> → 3 phrasings → re-search → <span class="keep">keep better set</span></div></div></li>
+        <li><span class="idx">6</span><div><div class="fn">_worth_injecting gate</div><div class="desc">Max score ≥ -4.0? No → <span class="pass">passthrough</span>. Disabled when reranker off.</div></div></li>
+        <li><span class="idx">7</span><div><div class="fn">expand_with_neighbors</div><div class="desc">±1 same-doc chunks around each hit</div></div></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="card c3">
+    <div class="head"><span class="dot"></span><h2>③ Context Injection</h2><span class="tag">preamble</span></div>
+    <div class="body">
+      <ul class="flow">
+        <li><span class="idx">1</span><div><div class="fn">Build preamble</div><div class="desc">Sources + page citations + grounding instructions</div></div></li>
+        <li><span class="idx">2</span><div><div class="fn">Prepend to user message</div><div class="desc"><code>[Source: doc, p. N]</code> excerpts + <code>### Question</code></div></div></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="card c4">
+    <div class="head"><span class="dot"></span><h2>④ Egress</h2><span class="tag">:8080</span></div>
+    <div class="body">
+      <ul class="flow">
+        <li><span class="idx">1</span><div><div class="fn">_fit_to_ctx</div><div class="desc">Runs on EVERY request (RAG and passthrough). Estimate tokens (2.5 ch/tok + tool schemas) → drop oldest → middle-trim oversized message → cap <code>max_tokens</code></div></div></li>
+        <li><span class="idx">2</span><div><div class="fn">Forward to llama-server</div><div class="desc">Progress watchdog: timeout = gap between chunks</div></div></li>
+        <li><span class="idx">3</span><div><div class="fn">Overflow retry net</div><div class="desc">400 <code>exceed_context_size</code> → parse tokens → scale estimator → re-trim → retry (3×)</div></div></li>
+        <li><span class="idx">4</span><div><div class="fn">Stream response</div><div class="desc">Relay SSE chunks, flush per chunk, <code>Connection: close</code></div></div></li>
+        <li><span class="idx">5</span><div><div class="fn">Response delivered</div><div class="desc">JSON or SSE</div></div></li>
+        <li><span class="idx">6</span><div><div class="fn">Log</div><div class="desc"><code>retrieval_log.jsonl</code> — question, queries, scores, timing</div></div></li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<!-- ===== KEY DESIGN DECISIONS ===== -->
+<div class="callout">
+  <h2>Key Design Decisions</h2>
+  <ul>
+    <li><b>Late chunking:</b> ONE forward pass over full doc → mean-pool token spans → each chunk carries whole-doc attention</li>
+    <li><b>Hybrid retrieval:</b> dense (meaning) + lexical (exact terms) fused via RRF — no score normalization</li>
+    <li><b>Agentic retry ONE-SHOT:</b> strong questions never pay for it</li>
+    <li><b>Injection gate disabled</b> when reranker off (RRF/cosine on different scale)</li>
+    <li><b>Streaming watchdog:</b> slow-but-alive model never cut off; only silence triggers 502</li>
+    <li><b>Greedy decoding (temp 0)</b> for all internal LLM calls: deterministic → stable gate decisions</li>
+  </ul>
+</div>
+
+<footer>
+  <span>RAG Proxy — Full Request Lifecycle</span>
+  <span>proxy :8090 · llama-server :8080 · bge-m3 · cross-encoder</span>
+</footer>
+
+</div>
+</body>
+</html>

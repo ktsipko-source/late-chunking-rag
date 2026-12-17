@@ -54,3 +54,5 @@ Thumbs.db
 # Claude Code local (machine-specific) settings — never commit workstation paths
 .claude/
 proxy_keys.json
+
+rag_proxy_lifecycle.pdf
